@@ -163,15 +163,13 @@ the automated form of `stage_config_to_release_limit_switch.cfg`.
 - Detect in `ontimer`: `MVCMD_ERROR` and/or position at/beyond an ender with target elsewhere
   (extend the error path at ~`:999–1008` / `_clear_mvcmd_error` at `:1081`).
 - `do_release_switch(self)` worker (`do_`-named): `command_stop` → `_clear_mvcmd_error` →
-  **standoff** (small move *away* from the tripped ender, clamped to the soft range) → if the
-  encoder loop refuses, **temporarily** `set_engine_settings(Feedback=EMF)`, standoff, then
-  **restore ENCODER** (runtime only, **no** `save_settings`) → **re-home** → report the original
-  move failed.
+  **standoff** (small move *away* from the tripped ender, clamped to the soft range) → **re-home**
+  → report the original move failed.
 - Attempt-capped; after N failures → non-operational with a loud error. Never drive *toward* the
   tripped switch.
 
-**Tests:** simulated `MVCMD_ERROR` ⇒ stop/clear/standoff/(EMF toggle+restore)/re-home sequence;
-attempt cap; non-operational after N.
+**Tests:** simulated `MVCMD_ERROR` ⇒ stop/clear/standoff/re-home sequence; attempt cap;
+non-operational after N.
 
 **Acceptance (hardware):** deliberately trip the lower switch ⇒ auto-release recovers and the
 move fails loudly (no silent bad acquisition).
