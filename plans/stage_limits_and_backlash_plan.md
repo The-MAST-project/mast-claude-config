@@ -4,13 +4,14 @@ Design: `MAST_unit/docs/stage_limits_and_backlash_design.md` (read it first; thi
 its decisions). Issue: `#442` (overshoot into the lower limit switch), with `#412` (move waits
 for *stop*, not *arrival*) as a prerequisite.
 
-Repo touched: primarily **MAST_unit** (`src/stage.py` — the driver, `tests/` — fakes/tests).
-The per-model defaults (travel limits, backlash params, reconcile targets) live **in the driver**,
-keyed by model string, exactly as today's per-FCU-version constants do; the **model comes from the
-config DB** (`Config().get_unit().stage.model`, already present on `StageConfig`). **MAST_common is
-touched only if** we later add an optional per-unit override block to `common/config/stage.py`; if
-so, use **identically named branches** in common and unit so their CIs build against each other
-(the project's CI-pairing convention). The core plan needs no config-schema change.
+Repo touched: **MAST_unit only** (`src/stage.py` — the driver, `tests/` — fakes/tests).
+The per-model defaults (travel limits, backlash params, reconcile targets) are **pure driver
+constants**, keyed by model string, exactly as today's per-FCU-version constants are; the **model
+comes from the config DB** (`Config().get_unit().stage.model`, already present on `StageConfig`).
+There is **no config-schema change and no config override** — `model` is the only new config input
+the driver reads; the two stage-config fields that already exist, `presets` (sky/spec) and
+`close_enough` (arrival tolerance), are used as-is. So **no MAST_common change and no CI-pairing**
+is needed for this plan.
 
 ## Decisions carried from the design (all resolved)
 
@@ -191,10 +192,10 @@ spec moves still land repeatably.
   `common/activities.py` members (antiplay runs under existing `Moving`/`Homing`), so no
   cross-repo activity renumbering and no `docs/adding-an-endpoint.md` change. If Phase 3 uses a
   worker thread, its target **must** be `do_`-named (`tests/contract/test_dispatch_naming`).
-- **Live config:** `stage.model` is read live through `self.conf`; the per-model numeric defaults
-  are driver constants (as today's FCU constants — not operator-tuned live). Any future per-unit
-  override would be read live (`tests/test_config_is_live.py`, the #214 rule). Reconcile reads the
-  model once at init (an action, not a per-use attribute) — acceptable.
+- **Live config:** `stage.model`, `presets` and `close_enough` are read live through `self.conf`;
+  the per-model numeric defaults are **pure driver constants** (as today's FCU constants — not in
+  config, not operator-tuned live, no override). Reconcile reads the model once at init (an action,
+  not a per-use attribute) — acceptable (`tests/test_config_is_live.py`, the #214 rule).
 - **Config dependency:** `stage.model` must be correct per unit in Mongo — verified fleet-wide
   (mast00–08 = `8MT173-20DCE2`; `mastw` = `8MT167-25LS-MEn1`). No new schema; the selector already
   exists. An unknown/absent model makes the stage non-operational by design.
