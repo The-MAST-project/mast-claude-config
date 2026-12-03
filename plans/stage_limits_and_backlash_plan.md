@@ -1,0 +1,236 @@
+# Implementation plan — stage soft limits, driver backlash & switch-safe moves
+
+Design: `MAST_unit/docs/stage_limits_and_backlash_design.md` (read it first; this plan assumes
+its decisions). Issue: `#442` (overshoot into the lower limit switch), with `#412` (move waits
+for *stop*, not *arrival*) as a prerequisite.
+
+Repo touched: **MAST_unit only** (`src/stage.py` — the driver, `tests/` — fakes/tests).
+The per-model defaults (travel limits, backlash params, reconcile targets) are **pure driver
+constants**, keyed by model string, exactly as today's per-FCU-version constants are; the **model
+comes from the config DB** (`Config().get_unit().stage.model`, already present on `StageConfig`).
+There is **no config-schema change and no config override** — `model` is the only new config input
+the driver reads; the two stage-config fields that already exist, `presets` (sky/spec) and
+`close_enough` (arrival tolerance), are used as-is. So **no MAST_common change and no CI-pairing**
+is needed for this plan.
+
+## Decisions carried from the design (all resolved)
+
+1. Antiplay-off is **tier A** — reconciled into the controller EEPROM, **written only if the
+   stored value differs**.
+2. `travel_min`/`travel_max` are **per model** — a driver table keyed by `stage.model`.
+   `travel_max = 334,900` (the measured live right border).
+3. **No park special-casing**; `travel_min` is an independent soft floor (default 0). The
+   backlash formula + `travel_min` clamp handle any `park_position` (50/100/1000) uniformly.
+   `home_standoff` is reconciled (tier A) so the coordinate frame is consistent fleet-wide.
+4. Protection ratings are **tier B** (assert-only, never written).
+5. Backlash overshoot `d(T) = 3300 if T > 3300 else round(0.30·T)` — self-switch-safe.
+6. Clear **only** `BORDER_IS_ENCODER` (tier A); leave `BORDER_STOP_LEFT`/`BORDER_STOP_RIGHT` as
+   found. This routes the driver onto its per-model limits (`src/stage.py:407` else-branch)
+   instead of the controller's stored borders.
+7. **No auto-release.** A stop short of target is reported as a **failure** (§7 arrival check) and
+   handled by the existing move-error path; the driver does not auto-home off a tripped switch.
+
+## Config units & coordinate frame (recap)
+
+Positions are the controller's **command units** (`command_move` steps, ~0…335000 full travel).
+Homing zeroes at the standoff point, so the lower switch sits at `−home_standoff` (live ~2000).
+All limits/park/backlash values are in these units, in the driver's per-model defaults table.
+
+## Fleet model census (hard evidence, config DB, 2026-12-02)
+
+- mast00–mast08: **`8MT173-20DCE2`** (DC + encoder, 20 mm) — uniform.
+- mast09–mast20: no unit config.
+- `mastw`: **`8MT167-25LS-MEn1`** (25 mm stepper), small presets (sky=12500, spec=8000).
+
+The per-model table therefore has (at least) a `8MT173-20DCE2` row for the production fleet and a
+distinct `8MT167-25LS-MEn1` row for `mastw`, so `mastw` is never handed the 20 mm travel ceiling.
+
+---
+
+## Phase 1 — per-model defaults + controller reconciliation
+
+**Goal:** one authoritative set of per-model defaults in the driver; at init, read the controller
+and **write EEPROM only for tier-A values that differ** (once), assert tier-B (warn only). No
+change to move behavior yet.
+
+**MAST_unit — `src/stage.py`**
+- A module-level per-model defaults table, keyed by model string, replacing today's
+  per-FCU-version `max_travel` constants:
+  ```python
+  @dataclass(frozen=True)
+  class StageModelDefaults:
+      travel_min: int
+      travel_max: int
+      park_position: int
+      backlash_full: int
+      backlash_low_frac: float
+      home_standoff: int          # HomeDelta
+      # tier-A reconcile targets:
+      antiplay_enabled: bool      # ENGINE_ANTIPLAY must be OFF
+      border_is_encoder: bool     # BORDER_IS_ENCODER must be clear
+      feedback_type: str          # "ENCODER"
+      microstep_mode: int
+      steps_per_rev: int
+      # tier-B assert-only:
+      engine_type: str            # "DC"
+      driver_type: str            # "INTEGRATE"
+
+  _MODEL_DEFAULTS: dict[str, StageModelDefaults] = {
+      "8MT173-20DCE2": StageModelDefaults(
+          travel_min=0, travel_max=334_900, park_position=100,
+          backlash_full=3300, backlash_low_frac=0.30, home_standoff=2000,
+          antiplay_enabled=False, border_is_encoder=False,
+          feedback_type="ENCODER", microstep_mode=9, steps_per_rev=200,
+          engine_type="DC", driver_type="INTEGRATE",
+      ),
+      # "8MT167-25LS-MEn1": StageModelDefaults(...)   # mastw — its own 25 mm numbers
+  }
+  ```
+- Selection: `self.conf.model` (read live from config) picks the row. An **unknown model ⇒ the
+  stage refuses to come up operational** with a clear error — never guess travel limits.
+- New `pyximc` calls used here: `get_feedback_settings`/`set_feedback_settings`,
+  `get_home_settings`/`set_home_settings`, `get_edges_settings`/`set_edges_settings`,
+  `set_engine_settings`, `command_save_settings` (all callable on `ximclib` like the existing
+  `get_*` — no argtypes needed).
+- Add `_reconcile_controller(self)` called from the startup/open path (right after the existing
+  `get_edges_settings`/`get_secure_settings` block, ~`src/stage.py:407–430`), **before** the
+  stage is declared operational:
+  - Resolve `defaults = _MODEL_DEFAULTS[self.conf.model]` (unknown ⇒ non-operational).
+  - For each tier-A field: read the owning struct, compare the field to the default; collect
+    diffs. For `BorderFlags`, compare/clear **only** the `BORDER_IS_ENCODER` bit and preserve
+    `BORDER_STOP_LEFT`/`BORDER_STOP_RIGHT`.
+  - If any diff: read-modify-write each affected struct (`set_*_settings`), then **one**
+    `command_save_settings`; log each `field: old -> new` at INFO.
+  - If none: DEBUG "stage config already matches"; **no EEPROM write**.
+  - Tier-B mismatch (`EngineType`/`DriverType`/encoder/ratings): `logger.warning`, no write.
+  - A failed reconcile write ⇒ stage comes up non-operational with the reason.
+- Guard against EEPROM wear: `command_save_settings` only when ≥1 tier-A value actually changed.
+- Live-config rule: reconcile reads `self.conf.model` **at init** (a one-time action, fine); the
+  numeric defaults are driver constants (as today's FCU constants), not cached per-use config.
+
+**Tests (`tests/`, fake controller):**
+- all-match ⇒ no `set_*`, no `command_save_settings`.
+- antiplay-on ⇒ exactly the engine struct written, `command_save_settings` called **once**.
+- `BORDER_IS_ENCODER` set ⇒ edges struct written with **only** that bit cleared; `STOP_LEFT`/
+  `STOP_RIGHT` preserved.
+- tier-B mismatch ⇒ WARNING, **no** write.
+- unknown `stage.model` ⇒ non-operational + reason.
+- reconcile write failure ⇒ non-operational + reason.
+
+**Acceptance:** boot on mast05 flips `ENGINE_ANTIPLAY` off once and never writes again on
+reboot; mast08 (antiplay already off, `BORDER_IS_ENCODER` already clear) writes nothing.
+`home_standoff` normalized to 2000 on both.
+
+---
+
+## Phase 2 — soft limits + arrival check (closes #412)
+
+**Goal:** every move validates against the configured range; completion is gated on *arrival*,
+not *stop*, so a switch-hit is a loud failure. Safe on its own; no antiplay yet.
+
+**MAST_unit — `src/stage.py`**
+- `_limits(self) -> tuple[int, int]`: `(travel_min, travel_max)` from
+  `_MODEL_DEFAULTS[self.conf.model]`, selected live; unknown model already refused in Phase 1.
+- `_validate_target(self, t) -> str | None`: None if `travel_min ≤ t ≤ travel_max`, else a
+  message. Wire into:
+  - `move_absolute` (replace the `min_travel <= position < max_travel` check at ~`:1176`),
+  - `move_relative` (**new** — compute `target = current + amount`, validate; today it has
+    *no* range check at ~`:1213–1246`),
+  - `move_to_preset` resolves a preset then goes through `move_absolute`, so it's covered.
+- `presets` (`:261`): `Min` becomes `park_position` from the model defaults (retire
+  `MIN_PRESET_CLEARANCE` at `:172`; keep `Middle` from real travel).
+- **Arrival gate:** end `StageActivities.Moving` only when `close_enough(self.target)` (mirror
+  the existing `StartingUp`+`close_enough` pattern at ~`:1008`); if the stage **stops** with
+  `|position − target| > close_enough`, record an error and surface the move as failed, through
+  the existing move-error path. The acquirer's `_move_stage`/`_await_stage` consumes this instead
+  of concluding on `is_moving`.
+
+**Tests:**
+- `move_absolute`/`move_relative`/`move_to_preset` reject out-of-range (incl. `move_relative`
+  with a large negative `amount`, previously unguarded).
+- stop-short (position ≠ target) ⇒ move reported failed, not success.
+
+**Acceptance:** `move_relative(-10**6)` is refused; a simulated stop away from target fails loudly.
+
+---
+
+## Phase 3 — driver-side backlash (from-above only)
+
+**Goal:** the driver performs the antiplay the controller no longer does (Phase 1 turned it
+off), from-above only, structurally switch-safe. **Depends on Phase 1 reconciled fleet-wide**
+(so no double overshoot during rollout) and on Phase 2's arrival gate.
+
+**MAST_unit — `src/stage.py`**
+- `_backlash_distance(self, target) -> int`: `backlash_full if target > backlash_full else
+  round(backlash_low_frac * target)` (params from `_MODEL_DEFAULTS[self.conf.model]`).
+- Restructure `move_absolute` into a validated **move sequence**:
+  - read fresh current `C`; if `C ≤ target` (or current unknown) → single leg to `target`.
+  - if `C > target` → two legs: `P = max(target − d, travel_min)`, then `target`.
+- Sequencing the two legs (pick at implementation):
+  - **(a) ontimer-advanced plan** — hold `self._move_plan = [P, target]`; `ontimer` issues the
+    next leg once `close_enough` of the current one. No thread; reuses the existing poll.
+    *Preferred* — no new thread, no dispatch-naming concern.
+  - **(b) `do_`-named worker thread** — `Thread(target=self.do_staged_move, …)` doing leg/await/
+    leg. If chosen, the method **must** be `do_`-prefixed (dispatch-naming contract test).
+- Abort between legs leaves the stage at `P` (≥ `travel_min`, safe); the move reports incomplete.
+
+**Tests:**
+- from-below ⇒ single `command_move`, no overshoot.
+- from-above ⇒ two legs ending upward; assert **no emitted command `< travel_min`**.
+- low park (50/100/1000) ⇒ small clamped leg, still switch-safe; no special-casing.
+- unknown/stale current ⇒ treated as from-above.
+- abort after leg 1 ⇒ incomplete, resting at `P`.
+
+**Acceptance (hardware, one unit):** a from-above move to `park` no longer approaches the switch;
+spec moves still land repeatably.
+
+---
+
+## Cross-cutting
+
+- **Contracts:** no new endpoints (internal changes to existing move methods + startup), no new
+  `common/activities.py` members (antiplay runs under existing `Moving`/`Homing`), so no
+  cross-repo activity renumbering and no `docs/adding-an-endpoint.md` change. If Phase 3 uses a
+  worker thread, its target **must** be `do_`-named (`tests/contract/test_dispatch_naming`).
+- **Live config:** `stage.model`, `presets` and `close_enough` are read live through `self.conf`;
+  the per-model numeric defaults are **pure driver constants** (as today's FCU constants — not in
+  config, not operator-tuned live, no override). Reconcile reads the model once at init (an action,
+  not a per-use attribute) — acceptable (`tests/test_config_is_live.py`, the #214 rule).
+- **Config dependency:** `stage.model` must be correct per unit in Mongo — verified fleet-wide
+  (mast00–08 = `8MT173-20DCE2`; `mastw` = `8MT167-25LS-MEn1`). No new schema; the selector already
+  exists. An unknown/absent model makes the stage non-operational by design.
+- **CI pairing:** needed **only if** a MAST_common change is actually made (e.g. the optional
+  override block). The core plan is MAST_unit-only, so a solo unit branch is fine; keep the
+  paired-branch rule for any common change.
+
+## Testing & hardware validation
+
+- All three phases are unit-testable with the existing fake-stage/`FakeMount` pattern — no
+  hardware. Local Python is 3.9 and has no pytest/ximc, so rely on CI (and mast08's venv for any
+  pyximc smoke, read-only, app not running there).
+- Hardware validation order: **mast08** first (antiplay already off, border bit already clear —
+  safe to exercise moves and the two-leg logic), then **one production unit** to confirm
+  `travel_min/max`/`home_standoff` against where the enders actually trip and that from-above
+  parks clear the switch, then fleet.
+
+## Risks / watch-items
+
+- **Position staleness (#150):** the from-above/below decision needs a fresh, settled `C`;
+  default to from-above when uncertain (the clamp keeps it safe regardless).
+- **`LeftBorder ≈ 6617` vs observed −2000 switch:** **resolved for our purposes** — clearing
+  `BORDER_IS_ENCODER` (Phase 1) routes the driver onto its own per-model limits regardless of the
+  controller's stored borders, so we no longer depend on the controller's border semantics.
+- **EEPROM endurance:** never `command_save_settings` on a clean boot; only when a tier-A value
+  changed.
+- **Unknown model:** refuse to come up operational rather than guess limits — a wrong model string
+  in Mongo is a provisioning error to surface, not to paper over.
+- **Phase ordering:** don't ship Phase 3 (driver antiplay) until Phase 1 (antiplay-off) is
+  reconciled on every participating unit, or moves double-overshoot.
+
+## Phasing summary
+
+| Phase | Lands | Safe alone? | Depends on |
+|---|---|---|---|
+| 1 | per-model defaults + reconcile (antiplay-off, clear `BORDER_IS_ENCODER`, standoff) | yes | — |
+| 2 | soft limits + arrival gate (#412) | yes | — |
+| 3 | driver backlash (from-above) | yes | Phase 1 fleet-wide, Phase 2 |
