@@ -5,28 +5,30 @@ its decisions). Issue: `#442` (overshoot into the lower limit switch), with `#41
 for *stop*, not *arrival*) as a prerequisite.
 
 Repo touched: **MAST_unit only** (`src/stage.py` — the driver, `tests/` — fakes/tests).
-The per-model defaults (travel limits, backlash params, reconcile targets) are **pure driver
-constants**, keyed by model string, exactly as today's per-FCU-version constants are; the **model
-comes from the config DB** (`Config().get_unit().stage.model`, already present on `StageConfig`).
+The defaults (travel limits, backlash params, reconcile targets) are **pure driver constants,
+keyed by FCU version** (v1/v2), exactly as today's per-FCU-version constants are. The **stage model
+comes from the config DB** (`Config().get_unit().stage.model`) and **defines the FCU version** via
+the existing `match` (`src/stage.py:375`); so the lookup is **model → FCU version → values**.
 There is **no config-schema change and no config override** — `model` is the only new config input
-the driver reads; the two stage-config fields that already exist, `presets` (sky/spec) and
-`close_enough` (arrival tolerance), are used as-is. So **no MAST_common change and no CI-pairing**
-is needed for this plan.
+the driver reads (it resolves the FCU version); the two stage-config fields that already exist,
+`presets` (sky/spec) and `close_enough` (arrival tolerance), are used as-is. So **no MAST_common
+change and no CI-pairing** is needed for this plan.
 
 ## Decisions carried from the design (all resolved)
 
 1. Antiplay-off is **tier A** — reconciled into the controller EEPROM, **written only if the
    stored value differs**.
-2. `travel_min`/`travel_max` are **per model** — a driver table keyed by `stage.model`.
-   `travel_max = 334,900` (the measured live right border).
+2. `travel_min`/`travel_max` are **per FCU version** (v1/v2) — a driver table keyed by
+   `FcuVersion`, which the config `stage.model` resolves (existing `match`, `src/stage.py:375`).
+   For FCU-v2 (`8MT173-20DCE2`), `travel_max = 334,900` (the measured live right border).
 3. **No park special-casing**; `travel_min` is an independent soft floor (default 0). The
    backlash formula + `travel_min` clamp handle any `park_position` (50/100/1000) uniformly.
    `home_standoff` is reconciled (tier A) so the coordinate frame is consistent fleet-wide.
 4. Protection ratings are **tier B** (assert-only, never written).
 5. Backlash overshoot `d(T) = 3300 if T > 3300 else round(0.30·T)` — self-switch-safe.
 6. Clear **only** `BORDER_IS_ENCODER` (tier A); leave `BORDER_STOP_LEFT`/`BORDER_STOP_RIGHT` as
-   found. This routes the driver onto its per-model limits (`src/stage.py:407` else-branch)
-   instead of the controller's stored borders.
+   found. This routes the driver onto its per-FCU-version limits (the `match self.fcu_version`
+   else-branch, `src/stage.py:416`) instead of the controller's stored borders.
 7. **No auto-release.** A stop short of target is reported as a **failure** (§7 arrival check) and
    handled by the existing move-error path; the driver does not auto-home off a tripped switch.
 
@@ -34,7 +36,7 @@ is needed for this plan.
 
 Positions are the controller's **command units** (`command_move` steps, ~0…335000 full travel).
 Homing zeroes at the standoff point, so the lower switch sits at `−home_standoff` (live ~2000).
-All limits/park/backlash values are in these units, in the driver's per-model defaults table.
+All limits/park/backlash values are in these units, in the driver's per-FCU-version defaults table.
 
 ## Fleet model census (hard evidence, config DB, 2026-12-02)
 
@@ -42,23 +44,25 @@ All limits/park/backlash values are in these units, in the driver's per-model de
 - mast09–mast20: no unit config.
 - `mastw`: **`8MT167-25LS-MEn1`** (25 mm stepper), small presets (sky=12500, spec=8000).
 
-The per-model table therefore has (at least) a `8MT173-20DCE2` row for the production fleet and a
-distinct `8MT167-25LS-MEn1` row for `mastw`, so `mastw` is never handed the 20 mm travel ceiling.
+Each model resolves to an FCU version (`8MT173-20DCE2`→v2, `8MT167-25LS-MEn1`→v1;
+`src/stage.py:375`), so the defaults table has (at least) a **v2** row for the production fleet and
+a distinct **v1** row for `mastw` — `mastw` is never handed the v2 (20 mm) travel ceiling.
 
 ---
 
-## Phase 1 — per-model defaults + controller reconciliation
+## Phase 1 — per-FCU-version defaults + controller reconciliation
 
-**Goal:** one authoritative set of per-model defaults in the driver; at init, read the controller
+**Goal:** one authoritative set of per-FCU-version defaults in the driver; at init, read the controller
 and **write EEPROM only for tier-A values that differ** (once), assert tier-B (warn only). No
 change to move behavior yet.
 
 **MAST_unit — `src/stage.py`**
-- A module-level per-model defaults table, keyed by model string, replacing today's
-  per-FCU-version `max_travel` constants:
+- A module-level per-FCU-version defaults table (keyed by `FcuVersion`), replacing today's inline
+  per-FCU-version `max_travel` constants. The existing `match self.conf.model` (`src/stage.py:375`)
+  already resolves the model to an `FcuVersion`:
   ```python
   @dataclass(frozen=True)
-  class StageModelDefaults:
+  class FcuDefaults:
       travel_min: int
       travel_max: int
       park_position: int
@@ -75,19 +79,21 @@ change to move behavior yet.
       engine_type: str            # "DC"
       driver_type: str            # "INTEGRATE"
 
-  _MODEL_DEFAULTS: dict[str, StageModelDefaults] = {
-      "8MT173-20DCE2": StageModelDefaults(
+  _FCU_DEFAULTS: dict[FcuVersion, FcuDefaults] = {
+      FcuVersion.v2: FcuDefaults(          # 8MT173-20DCE2 (production fleet, mast00-08)
           travel_min=0, travel_max=334_900, park_position=100,
           backlash_full=3300, backlash_low_frac=0.30, home_standoff=2000,
           antiplay_enabled=False, border_is_encoder=False,
           feedback_type="ENCODER", microstep_mode=9, steps_per_rev=200,
           engine_type="DC", driver_type="INTEGRATE",
       ),
-      # "8MT167-25LS-MEn1": StageModelDefaults(...)   # mastw — its own 25 mm numbers
+      # FcuVersion.v1: FcuDefaults(...)    # 8MT167-25LS-MEn1 (mastw) — its own 25 mm numbers
   }
   ```
-- Selection: `self.conf.model` (read live from config) picks the row. An **unknown model ⇒ the
-  stage refuses to come up operational** with a clear error — never guess travel limits.
+- Selection: the existing `match self.conf.model` (`src/stage.py:375`) resolves `self.fcu_version`
+  (read live from config); `_FCU_DEFAULTS[self.fcu_version]` is the row. An **unknown model ⇒ the
+  stage refuses to come up operational** — already the existing behavior (the match raises); never
+  guess travel limits.
 - New `pyximc` calls used here: `get_feedback_settings`/`set_feedback_settings`,
   `get_home_settings`/`set_home_settings`, `get_edges_settings`/`set_edges_settings`,
   `set_engine_settings`, `command_save_settings` (all callable on `ximclib` like the existing
@@ -95,7 +101,7 @@ change to move behavior yet.
 - Add `_reconcile_controller(self)` called from the startup/open path (right after the existing
   `get_edges_settings`/`get_secure_settings` block, ~`src/stage.py:407–430`), **before** the
   stage is declared operational:
-  - Resolve `defaults = _MODEL_DEFAULTS[self.conf.model]` (unknown ⇒ non-operational).
+  - Resolve `defaults = _FCU_DEFAULTS[self.fcu_version]` (unknown model ⇒ non-operational via the `src/stage.py:375` match).
   - For each tier-A field: read the owning struct, compare the field to the default; collect
     diffs. For `BorderFlags`, compare/clear **only** the `BORDER_IS_ENCODER` bit and preserve
     `BORDER_STOP_LEFT`/`BORDER_STOP_RIGHT`.
@@ -130,7 +136,7 @@ not *stop*, so a switch-hit is a loud failure. Safe on its own; no antiplay yet.
 
 **MAST_unit — `src/stage.py`**
 - `_limits(self) -> tuple[int, int]`: `(travel_min, travel_max)` from
-  `_MODEL_DEFAULTS[self.conf.model]`, selected live; unknown model already refused in Phase 1.
+  `_FCU_DEFAULTS[self.fcu_version]`, selected live; unknown model already refused in Phase 1.
 - `_validate_target(self, t) -> str | None`: None if `travel_min ≤ t ≤ travel_max`, else a
   message. Wire into:
   - `move_absolute` (replace the `min_travel <= position < max_travel` check at ~`:1176`),
@@ -162,7 +168,7 @@ off), from-above only, structurally switch-safe. **Depends on Phase 1 reconciled
 
 **MAST_unit — `src/stage.py`**
 - `_backlash_distance(self, target) -> int`: `backlash_full if target > backlash_full else
-  round(backlash_low_frac * target)` (params from `_MODEL_DEFAULTS[self.conf.model]`).
+  round(backlash_low_frac * target)` (params from `_FCU_DEFAULTS[self.fcu_version]`).
 - Restructure `move_absolute` into a validated **move sequence**:
   - read fresh current `C`; if `C ≤ target` (or current unknown) → single leg to `target`.
   - if `C > target` → two legs: `P = max(target − d, travel_min)`, then `target`.
@@ -193,7 +199,7 @@ spec moves still land repeatably.
   cross-repo activity renumbering and no `docs/adding-an-endpoint.md` change. If Phase 3 uses a
   worker thread, its target **must** be `do_`-named (`tests/contract/test_dispatch_naming`).
 - **Live config:** `stage.model`, `presets` and `close_enough` are read live through `self.conf`;
-  the per-model numeric defaults are **pure driver constants** (as today's FCU constants — not in
+  the per-FCU-version numeric defaults are **pure driver constants** (as today's FCU constants — not in
   config, not operator-tuned live, no override). Reconcile reads the model once at init (an action,
   not a per-use attribute) — acceptable (`tests/test_config_is_live.py`, the #214 rule).
 - **Config dependency:** `stage.model` must be correct per unit in Mongo — verified fleet-wide
@@ -218,7 +224,7 @@ spec moves still land repeatably.
 - **Position staleness (#150):** the from-above/below decision needs a fresh, settled `C`;
   default to from-above when uncertain (the clamp keeps it safe regardless).
 - **`LeftBorder ≈ 6617` vs observed −2000 switch:** **resolved for our purposes** — clearing
-  `BORDER_IS_ENCODER` (Phase 1) routes the driver onto its own per-model limits regardless of the
+  `BORDER_IS_ENCODER` (Phase 1) routes the driver onto its own per-FCU-version limits regardless of the
   controller's stored borders, so we no longer depend on the controller's border semantics.
 - **EEPROM endurance:** never `command_save_settings` on a clean boot; only when a tier-A value
   changed.
@@ -231,6 +237,6 @@ spec moves still land repeatably.
 
 | Phase | Lands | Safe alone? | Depends on |
 |---|---|---|---|
-| 1 | per-model defaults + reconcile (antiplay-off, clear `BORDER_IS_ENCODER`, standoff) | yes | — |
+| 1 | per-FCU-version defaults + reconcile (antiplay-off, clear `BORDER_IS_ENCODER`, standoff) | yes | — |
 | 2 | soft limits + arrival gate (#412) | yes | — |
 | 3 | driver backlash (from-above) | yes | Phase 1 fleet-wide, Phase 2 |
