@@ -23,7 +23,9 @@ change and no CI-pairing** is needed for this plan.
    For FCU-v2 (`8MT173-20DCE2`), `travel_max = 334,900` (the measured live right border).
 3. **No park special-casing**; `travel_min` is an independent soft floor (default 0). The
    backlash formula + `travel_min` clamp handle any `park_position` (50/100/1000) uniformly.
-   `home_standoff` is reconciled (tier A) so the coordinate frame is consistent fleet-wide.
+   `home_standoff` (HomeDelta) is reconciled (tier A), **pinned to 2000** (fixed write-if-differs,
+   not re-measured per home — must clear the switch, so not shrunk), so the coordinate frame is
+   consistent fleet-wide.
 4. Protection ratings are **tier B** (assert-only, never written).
 5. Backlash overshoot `d(T) = 3300 if T > 3300 else round(0.30·T)` — self-switch-safe.
 6. Clear **only** `BORDER_IS_ENCODER` (tier A); leave `BORDER_STOP_LEFT`/`BORDER_STOP_RIGHT` as
@@ -35,7 +37,8 @@ change and no CI-pairing** is needed for this plan.
 ## Config units & coordinate frame (recap)
 
 Positions are the controller's **command units** (`command_move` steps, ~0…335000 full travel).
-Homing zeroes at the standoff point, so the lower switch sits at `−home_standoff` (live ~2000).
+Homing zeroes at the standoff point, so the lower switch sits at `−home_standoff` (pinned to 2000;
+live 2004/2004/2000). `command_home` → `command_zero` is our existing home/zero dance (`stage.py:548`, `:578`).
 All limits/park/backlash values are in these units, in the driver's per-FCU-version defaults table.
 
 ## Fleet model census (hard evidence, config DB, 2026-12-02)
