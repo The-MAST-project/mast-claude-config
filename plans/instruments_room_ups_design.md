@@ -43,8 +43,8 @@ Two columns: **Nameplate** (PSU/rated max — use for capacity headroom) and **T
 | Flux-meter camera | 1 | ~15 | ~8 | typical small machine-vision camera (assumption) |
 | Ethernet switch | 1 | ~30 | ~20 | managed, **non-PoE** (confirmed) |
 | DLI PDUs | 3 | ~30 | ~15 | PDU's own draw ~5 W each (3 units) |
-| `mast-ns-control` — Gigabyte **TRX50 AERO D** (AMD Threadripper 7000) | 1 | ~1200 | ~300 | **workstation-class**, not an office PC; ~350 W-TDP CPU; typical at mid-load; PSU nameplate est. (confirm CPU/GPU/PSU) |
-| `mast-ns-spec` — ASUS **Pro WS WRX90E-SAGE SE** (AMD Threadripper PRO 7000WX) | 1 | ~1500 | ~350 | **workstation-class**; ~350 W-TDP CPU, 8-ch RAM, many PCIe; typical at mid-load; PSU nameplate est. (confirm CPU/GPU/PSU) |
+| `mast-ns-control` — Gigabyte **TRX50 AERO D** (AMD Threadripper 7000) | 1 | ~1200 | ~300 | **workstation-class**, not an office PC; ~350 W-TDP CPU; **no GPU**; typical at mid-load; PSU nameplate estimated |
+| `mast-ns-spec` — ASUS **Pro WS WRX90E-SAGE SE** (AMD Threadripper PRO 7000WX) | 1 | ~1500 | ~350 | **workstation-class**; ~350 W-TDP CPU, 8-ch RAM, many PCIe; **no GPU**; typical at mid-load; PSU nameplate estimated |
 | **Subtotal — compute + detectors + network** | | **~3.2 kW** | **~0.88 kW** | servers now dominate (Threadripper workstations) |
 | A4001 recirculating chiller | 1 | **~1300** | **~800** | **ESTIMATE** — small compressor chiller; manual has no rating; confirm from name tag. Has start-up inrush (compressor LRA ~3–6× running). |
 | **Room total** | | **~4.5 kW** | **~1.68 kW** | mains / circuit planning |
@@ -127,9 +127,10 @@ item in the scheme.
    and whether 2.2 vs 3 kVA.
 2. ✓ **Chiller is on a DLI switchable outlet** — confirmed; `mast-ns-spec` can shed it by opening
    that outlet.
-3. **Server hardware** — models now known (TRX50 AERO D / Threadripper 7000; Pro WS WRX90E-SAGE SE /
-   Threadripper PRO 7000WX). Still need the **CPU model, any GPU, and PSU wattage** per machine —
-   these are the largest load and swing the total most (a GPU could add 100–450 W each).
+3. ✓ **Server hardware** — models known (TRX50 AERO D / Threadripper 7000; Pro WS WRX90E-SAGE SE /
+   Threadripper PRO 7000WX), **no GPUs** (confirmed). Going with the estimates: ~300 W / ~1200 W PSU
+   (control), ~350 W / ~1500 W PSU (spec). Exact CPU model and PSU wattage are optional to confirm —
+   with 350 W-TDP CPUs and no GPU they won't move the sizing materially.
 4. ✓ **No PoE on the switch** — confirmed; the ~30 W figure stands.
 5. ✓ **PDU count = 3** — confirmed (reflected in §2).
 6. **MAST_spec #114** — must be fixed (or bypassed for the outage path) before relying on
