@@ -222,13 +222,31 @@ spec moves still land repeatably.
   `travel_min/max`/`home_standoff` against where the enders actually trip and that from-above
   parks clear the switch, then fleet.
 
+## Hardware validation (mast00, 2026-12-07)
+
+Characterized on a live production FCU-v2 controller (`8MT173-20DCE2`, COM11); read-only + bounded
+moves in [+10000, +50000], all settings restored, no EEPROM save:
+
+- **Homing + frame:** homes cleanly (~5.5 s); after `command_home` → `command_zero`, home = 0 and
+  the lower switch ≈ **−2000** (standoff ≈ 2004) — confirms the coordinate frame.
+- **Standoff sizing:** the lower switch's active band is wide (≈ −2016 up to below −872), so the
+  standoff must be ≳ ~1150 to clear it — **2000 clears it, 100 would not** (validates the pin).
+- **Antiplay-off precondition (Phase 3):** with antiplay cleared, from-above moves land **exactly**
+  (zero overshoot) — the controller adds no dip of its own.
+- **Encoder-borders:** enforced (a toward-move truncates at the border with `MVCMD_ERROR` + a
+  virtual edge, L & R) **but an active encoder border BLOCKS homing** (halts at the border, false
+  `IS_HOMED`). ⇒ **Keep `BORDER_IS_ENCODER` clear** (Phase 1); do **not** enforce encoder-borders —
+  it would break homing. Software validation (Phase 2) is the path.
+- Still unmeasured: the real **upper ender**, so `travel_max = 334,900` stays the live right-border
+  figure, hardware-to-confirm.
+
 ## Risks / watch-items
 
 - **Position staleness (#150):** the from-above/below decision needs a fresh, settled `C`;
   default to from-above when uncertain (the clamp keeps it safe regardless).
-- **`LeftBorder ≈ 6617` vs observed −2000 switch:** **resolved for our purposes** — clearing
-  `BORDER_IS_ENCODER` (Phase 1) routes the driver onto its own per-FCU-version limits regardless of the
-  controller's stored borders, so we no longer depend on the controller's border semantics.
+- **`LeftBorder ≈ 6617` vs observed −2000 switch:** **resolved** — with `BORDER_IS_ENCODER` clear
+  the stored 6617 is dormant (confirmed on mast00; see Hardware validation), and clearing it (Phase 1)
+  routes the driver onto its own per-FCU-version limits regardless of the controller's stored borders.
 - **EEPROM endurance:** never `command_save_settings` on a clean boot; only when a tier-A value
   changed.
 - **Unknown model:** refuse to come up operational rather than guess limits — a wrong model string
