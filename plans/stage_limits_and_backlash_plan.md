@@ -4,7 +4,9 @@ Design: `MAST_unit/docs/stage_limits_and_backlash_design.md` (read it first; thi
 its decisions). Issue: `#442` (overshoot into the lower limit switch), with `#412` (move waits
 for *stop*, not *arrival*) as a prerequisite.
 
-Repo touched: **MAST_unit only** (`src/stage.py` — the driver, `tests/` — fakes/tests).
+Repo touched: **MAST_unit only** — `src/stage.py` (the driver) plus, for the `#412` arrival check,
+the four stage-preset consumers `src/acquirer.py`, `src/autofocusing.py`, `src/focus_on_star/session.py`
+and `src/flux_metering/session.py`; `tests/` — fakes/tests.
 The defaults (travel limits, backlash params, reconcile targets) are **pure driver constants,
 keyed by FCU version** (v1/v2), exactly as today's per-FCU-version constants are. The **stage model
 comes from the config DB** (`Config().get_unit().stage.model`) and **defines the FCU version** via
@@ -13,6 +15,14 @@ There is **no config-schema change and no config override** — `model` is the o
 the driver reads (it resolves the FCU version); the two stage-config fields that already exist,
 `presets` (sky/spec) and `close_enough` (arrival tolerance), are used as-is. So **no MAST_common
 change and no CI-pairing** is needed for this plan.
+
+> **Status (2026-12-07): implemented in `MAST_unit#448` (open), validated on mast00.** All three
+> phases shipped; the full unit suite is green on real Windows + ximc, and a live run showed a
+> from-above move going two-leg and landing exactly, an out-of-range `move_relative` refused by the
+> driver, and the encoder-border enabled after home / cleared on shutdown. The `#412` arrival check
+> landed in the stage (`move_error` + `why_not_operational`) **and in all four preset-moving
+> consumers** (acquirer, autofocus, focus_on_star, flux_metering). The per-phase notes below record
+> what shipped.
 
 ## Decisions carried from the design (all resolved)
 
@@ -160,11 +170,18 @@ not *stop*, so a switch-hit is a loud failure. Safe on its own; no antiplay yet.
   - `move_to_preset` resolves a preset then goes through `move_absolute`, so it's covered.
 - `presets` (`:261`): `Min` becomes `park_position` from the model defaults (retire
   `MIN_PRESET_CLEARANCE` at `:172`; keep `Middle` from real travel).
-- **Arrival gate:** end `StageActivities.Moving` only when `close_enough(self.target)` (mirror
-  the existing `StartingUp`+`close_enough` pattern at ~`:1008`); if the stage **stops** with
-  `|position − target| > close_enough`, record an error and surface the move as failed, through
-  the existing move-error path. The acquirer's `_move_stage`/`_await_stage` consumes this instead
-  of concluding on `is_moving`.
+- **Arrival gate:** end `StageActivities.Moving` only when `close_enough(self.target)`; a stop short
+  (`MVCMD_ERROR`, or stationary off-target past `MAX_MOVE_NUDGES` re-nudges) records `self._move_error`
+  (exposed as the `move_error` property and in `why_not_operational`) and ends the activity.
+  `move_error` is cleared when the next move is commanded and on any arrival — **including the
+  already-there `close_enough` branch** of `move_absolute`/`move_to_preset`, so a no-op move cannot
+  leave a consumer reading a stale failure.
+- **Consumers (what actually closes #412).** Detection alone is not enough: every path that moves the
+  stage to a preset and then assumes it arrived must refuse to proceed on a refused **or**
+  stopped-short move. Shipped in all four: the acquirer (`_move_stage`, the FCU-v2 mirror-out/SPEC
+  phases), `autofocusing._run_autofocus` (→ Sky), `focus_on_star._position_stage` (→ Sky/Spec) and
+  `flux_metering._position_folding_mirror` (→ SPEC; it already waited on `at_preset`, now fails fast
+  on `move_error`/refusal instead of waiting out the timeout).
 
 **Tests:**
 - `move_absolute`/`move_relative`/`move_to_preset` reject out-of-range (incl. `move_relative`
@@ -187,12 +204,11 @@ off), from-above only, structurally switch-safe. **Depends on Phase 1 reconciled
 - Restructure `move_absolute` into a validated **move sequence**:
   - read fresh current `C`; if `C ≤ target` (or current unknown) → single leg to `target`.
   - if `C > target` → two legs: `P = max(target − d, travel_min)`, then `target`.
-- Sequencing the two legs (pick at implementation):
-  - **(a) ontimer-advanced plan** — hold `self._move_plan = [P, target]`; `ontimer` issues the
-    next leg once `close_enough` of the current one. No thread; reuses the existing poll.
-    *Preferred* — no new thread, no dispatch-naming concern.
-  - **(b) `do_`-named worker thread** — `Thread(target=self.do_staged_move, …)` doing leg/await/
-    leg. If chosen, the method **must** be `do_`-prefixed (dispatch-naming contract test).
+- Sequencing the two legs — **shipped: (a), the ontimer-advanced plan.** `move_absolute` issues the
+  first leg and stores the rest in `self._move_plan`; `ontimer` issues the next once `close_enough`
+  of the current leg (`self._leg_target`), while `self.target` stays the overall destination (so
+  status/consumers read the final target, not the pre-position). No new thread, no dispatch-naming
+  concern. (Rejected alternative (b): a `do_`-named worker thread.)
 - Abort between legs leaves the stage at `P` (≥ `travel_min`, safe); the move reports incomplete.
 
 **Tests:**
@@ -256,6 +272,13 @@ moves in [+10000, +50000], all settings restored, no EEPROM save:
 - **XILab with borders set (human-driven):** *Go home* errored obviously (Home red, stopped at the
   border, left-limit marker, **no** "homed" indicator) and self-cleared on move-away; XILab
   preserved our RAM borders. ⇒ the Option-B footgun is benign.
+- **Phases 2–3 end-to-end (full unit app):** a from-above move to `min` went two-leg
+  (`190000 → 1100 via 1000` → "reached pre-position 1000, final approach to 1100"), landing exactly
+  at 1100; a from-above `move_relative` likewise (`101100 → 51100 via 47800`); from-below moves were
+  single-leg. An out-of-range `move_relative` (`−5000` at 1100) was refused by the driver
+  (`out of range: 1000 <= position <= 334000`), not left to the border. The border was enabled after
+  home and cleared on `shutdown()` (logged). The full unit suite — including the stop-short checks
+  for all four consumers and the `_move_legs`/`_backlash_distance` unit tests — passes on mast00.
 
 ## Risks / watch-items
 
@@ -274,8 +297,12 @@ moves in [+10000, +50000], all settings restored, no EEPROM save:
 
 ## Phasing summary
 
-| Phase | Lands | Safe alone? | Depends on |
-|---|---|---|---|
-| 1 | per-FCU-version defaults + reconcile (antiplay-off, encoder-borders set + home-toggle, standoff) | yes | — |
-| 2 | soft limits + arrival gate (#412) | yes | — |
-| 3 | driver backlash (from-above) | yes | Phase 1 fleet-wide, Phase 2 |
+| Phase | Lands | Safe alone? | Depends on | Status |
+|---|---|---|---|---|
+| 1 | per-FCU-version defaults + reconcile (antiplay-off, encoder-borders set + home-toggle, standoff) | yes | — | shipped (#448) |
+| 2 | soft limits + arrival gate (#412), incl. all four consumers | yes | — | shipped (#448) |
+| 3 | driver backlash (from-above), ontimer-advanced two-leg | yes | Phase 1 fleet-wide, Phase 2 | shipped (#448) |
+
+All three shipped together in `MAST_unit#448` and validated on mast00; Phase 3's "Phase 1 fleet-wide"
+dependency still holds for **rollout** (don't run the driver backlash on a unit whose controller
+antiplay has not yet been reconciled off).
