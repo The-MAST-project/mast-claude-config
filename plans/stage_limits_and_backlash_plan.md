@@ -20,17 +20,22 @@ change and no CI-pairing** is needed for this plan.
    stored value differs**.
 2. `travel_min`/`travel_max` are **per FCU version** (v1/v2) — a driver table keyed by
    `FcuVersion`, which the config `stage.model` resolves (existing `match`, `src/stage.py:375`).
-   For FCU-v2 (`8MT173-20DCE2`), `travel_max = 334,900` (the measured live right border).
-3. **No park special-casing**; `travel_min` is an independent soft floor (default 0). The
-   backlash formula + `travel_min` clamp handle any `park_position` (50/100/1000) uniformly.
-   `home_standoff` (HomeDelta) is reconciled (tier A), **pinned to 2000** (fixed write-if-differs,
-   not re-measured per home — must clear the switch, so not shrunk), so the coordinate frame is
-   consistent fleet-wide.
+   FCU-v2 (`8MT173-20DCE2`): `travel_min = 1000`, `travel_max = 334,000` (inner soft limits),
+   sitting **inside** the controller encoder-borders 0 / 334,911 (Standa factory `RightBorder`;
+   the physical upper switch is > 345,000, so `travel_max` is not switch-limited, just above the
+   fleet's max preset 326,427).
+3. **No park special-casing.** `park_position = 1100` — the 'min' preset that retracts the fold
+   **mirror fully out of the frame**. The backlash formula + `travel_min` clamp keep any park
+   switch- and border-safe. `home_standoff` (HomeDelta) is reconciled (tier A), **pinned to 2000**
+   (fixed write-if-differs, not re-measured; must clear the switch, so not shrunk).
 4. Protection ratings are **tier B** (assert-only, never written).
 5. Backlash overshoot `d(T) = 3300 if T > 3300 else round(0.30·T)` — self-switch-safe.
-6. Clear **only** `BORDER_IS_ENCODER` (tier A); leave `BORDER_STOP_LEFT`/`BORDER_STOP_RIGHT` as
-   found. This routes the driver onto its per-FCU-version limits (the `match self.fcu_version`
-   else-branch, `src/stage.py:416`) instead of the controller's stored borders.
+6. **Option B — adopt encoder-border enforcement** (tier A): set `BORDER_IS_ENCODER` with
+   `LeftBorder=0` / `RightBorder=334,911` (outer backstop; the driver's 1000/334,000 soft limits sit
+   inside). **Toggled off around every home** (an active encoder border blocks homing — HW §) and
+   **cleared best-effort on `Component.shutdown()`**. Backstop for non-driver clients (XILab) and
+   driver bugs, above the physical switch. `MicrostepMode`/`StepsPerRev` **dropped** from the
+   reconcile (vestigial on a DC+encoder stage).
 7. **No auto-release.** A stop short of target is reported as a **failure** (§7 arrival check) and
    handled by the existing move-error path; the driver does not auto-home off a tripped switch.
 
@@ -66,31 +71,31 @@ change to move behavior yet.
   ```python
   @dataclass(frozen=True)
   class FcuDefaults:
+      # inner driver soft limits:
       travel_min: int
       travel_max: int
-      park_position: int
+      park_position: int          # 'min' preset: mirror fully OUT of the frame
       backlash_full: int
       backlash_low_frac: float
-      home_standoff: int          # HomeDelta
       # tier-A reconcile targets:
+      home_standoff: int          # HomeDelta
       antiplay_enabled: bool      # ENGINE_ANTIPLAY must be OFF
-      border_is_encoder: bool     # BORDER_IS_ENCODER must be clear
       feedback_type: str          # "ENCODER"
-      microstep_mode: int
-      steps_per_rev: int
+      left_border: int            # encoder LeftBorder  (OUTER backstop; IS_ENCODER set in operation)
+      right_border: int           # encoder RightBorder (OUTER backstop)
       # tier-B assert-only:
       engine_type: str            # "DC"
       driver_type: str            # "INTEGRATE"
 
   _FCU_DEFAULTS: dict[FcuVersion, FcuDefaults] = {
       FcuVersion.v2: FcuDefaults(          # 8MT173-20DCE2 (production fleet, mast00-08)
-          travel_min=0, travel_max=334_900, park_position=100,
-          backlash_full=3300, backlash_low_frac=0.30, home_standoff=2000,
-          antiplay_enabled=False, border_is_encoder=False,
-          feedback_type="ENCODER", microstep_mode=9, steps_per_rev=200,
+          travel_min=1000, travel_max=334_000, park_position=1100,
+          backlash_full=3300, backlash_low_frac=0.30,
+          home_standoff=2000, antiplay_enabled=False, feedback_type="ENCODER",
+          left_border=0, right_border=334_911,
           engine_type="DC", driver_type="INTEGRATE",
       ),
-      # FcuVersion.v1: FcuDefaults(...)    # 8MT167-25LS-MEn1 (mastw) — its own 25 mm numbers
+      # FcuVersion.v1: FcuDefaults(...)    # 8MT167-25LS-MEn1 (mastw) — its own numbers
   }
   ```
 - Selection: the existing `match self.conf.model` (`src/stage.py:375`) resolves `self.fcu_version`
@@ -105,9 +110,14 @@ change to move behavior yet.
   `get_edges_settings`/`get_secure_settings` block, ~`src/stage.py:407–430`), **before** the
   stage is declared operational:
   - Resolve `defaults = _FCU_DEFAULTS[self.fcu_version]` (unknown model ⇒ non-operational via the `src/stage.py:375` match).
-  - For each tier-A field: read the owning struct, compare the field to the default; collect
-    diffs. For `BorderFlags`, compare/clear **only** the `BORDER_IS_ENCODER` bit and preserve
-    `BORDER_STOP_LEFT`/`BORDER_STOP_RIGHT`.
+  - **Tier-A scalars** (antiplay off, feedback ENCODER, home_standoff): read the owning struct,
+    compare to the default, collect diffs; write-if-different.
+  - **Encoder-border (Option B)** is tied to the home cycle, not a plain scalar diff: `IS_ENCODER`
+    is **cleared before `command_home`** (an active border blocks homing), and `LeftBorder`/
+    `RightBorder` + `IS_ENCODER` are **(re)written after `command_zero`** — once the stage is moved
+    into `[travel_min, travel_max]` — because the border values are only meaningful in the fresh
+    post-home frame. `BorderFlags` read-modify-write: set `BORDER_IS_ENCODER`, leave
+    `BORDER_STOP_LEFT`/`RIGHT` as found.
   - If any diff: read-modify-write each affected struct (`set_*_settings`), then **one**
     `command_save_settings`; log each `field: old -> new` at INFO.
   - If none: DEBUG "stage config already matches"; **no EEPROM write**.
@@ -120,15 +130,17 @@ change to move behavior yet.
 **Tests (`tests/`, fake controller):**
 - all-match ⇒ no `set_*`, no `command_save_settings`.
 - antiplay-on ⇒ exactly the engine struct written, `command_save_settings` called **once**.
-- `BORDER_IS_ENCODER` set ⇒ edges struct written with **only** that bit cleared; `STOP_LEFT`/
-  `STOP_RIGHT` preserved.
+- **Border toggle**: the home path clears `IS_ENCODER` before `command_home`, and sets it (with
+  `LeftBorder`/`RightBorder`) only **after** `command_zero` + a move into range; `shutdown()` clears
+  it. `BorderFlags` read-modify-write preserves `STOP_LEFT`/`STOP_RIGHT`.
 - tier-B mismatch ⇒ WARNING, **no** write.
 - unknown `stage.model` ⇒ non-operational + reason.
 - reconcile write failure ⇒ non-operational + reason.
 
-**Acceptance:** boot on mast05 flips `ENGINE_ANTIPLAY` off once and never writes again on
-reboot; mast08 (antiplay already off, `BORDER_IS_ENCODER` already clear) writes nothing.
-`home_standoff` normalized to 2000 on both.
+**Acceptance:** boot flips `ENGINE_ANTIPLAY` off once; `home_standoff` normalized to 2000; after
+homing the encoder-borders read `LeftBorder=0`/`RightBorder=334911` with `IS_ENCODER` **set**; a
+clean `shutdown()` leaves `IS_ENCODER` **clear**. A reboot with everything already correct writes
+no EEPROM.
 
 ---
 
@@ -217,10 +229,10 @@ spec moves still land repeatably.
 - All three phases are unit-testable with the existing fake-stage/`FakeMount` pattern — no
   hardware. Local Python is 3.9 and has no pytest/ximc, so rely on CI (and mast08's venv for any
   pyximc smoke, read-only, app not running there).
-- Hardware validation order: **mast08** first (antiplay already off, border bit already clear —
-  safe to exercise moves and the two-leg logic), then **one production unit** to confirm
-  `travel_min/max`/`home_standoff` against where the enders actually trip and that from-above
-  parks clear the switch, then fleet.
+- Hardware already characterized on **mast00** (production FCU-v2) — see Hardware validation below.
+  (mast08's stage is **dead** — motor unpowered/unhomed — so it can't be exercised; that's why the
+  live tests ran on mast00.) At rollout, confirm each unit homes, parks clear, and that the
+  reconcile leaves the expected borders/antiplay — then fleet.
 
 ## Hardware validation (mast00, 2026-12-07)
 
@@ -235,18 +247,24 @@ moves in [+10000, +50000], all settings restored, no EEPROM save:
   (zero overshoot) — the controller adds no dip of its own.
 - **Encoder-borders:** enforced (a toward-move truncates at the border with `MVCMD_ERROR` + a
   virtual edge, L & R) **but an active encoder border BLOCKS homing** (halts at the border, false
-  `IS_HOMED`). ⇒ **Keep `BORDER_IS_ENCODER` clear** (Phase 1); do **not** enforce encoder-borders —
-  it would break homing. Software validation (Phase 2) is the path.
-- Still unmeasured: the real **upper ender**, so `travel_max = 334,900` stays the live right-border
-  figure, hardware-to-confirm.
+  `IS_HOMED`). ⇒ **adopt Option B** — set the borders as the backstop, **toggle `IS_ENCODER` off
+  around every home**, clear best-effort on `shutdown()`.
+- **Upper end:** the stage ran **freely to 345,000** (no `RIGHT_EDGE`) with `IS_ENCODER` clear — the
+  stale 334889 / retired 343544 are dormant. Standa's factory `RightBorder = 334,911` is the
+  intended usable top; the **physical** upper switch is beyond 345,000. ⇒ `travel_max = 334,000`
+  (inside 334,911), `RightBorder = 334,911`.
+- **XILab with borders set (human-driven):** *Go home* errored obviously (Home red, stopped at the
+  border, left-limit marker, **no** "homed" indicator) and self-cleared on move-away; XILab
+  preserved our RAM borders. ⇒ the Option-B footgun is benign.
 
 ## Risks / watch-items
 
 - **Position staleness (#150):** the from-above/below decision needs a fresh, settled `C`;
   default to from-above when uncertain (the clamp keeps it safe regardless).
-- **`LeftBorder ≈ 6617` vs observed −2000 switch:** **resolved** — with `BORDER_IS_ENCODER` clear
-  the stored 6617 is dormant (confirmed on mast00; see Hardware validation), and clearing it (Phase 1)
-  routes the driver onto its own per-FCU-version limits regardless of the controller's stored borders.
+- **Stale stored borders (6639/334889):** these are Standa's factory values; under Option B we
+  **rewrite** `LeftBorder`/`RightBorder` to our own (0 / 334,911) after each home, so no reliance on
+  whatever drifted in — and we **deviate from Standa's `LeftBorder = 6639`** down to 0 to allow a low
+  park (mirror fully out). Per-home rewrite is required because `command_zero` re-frames the counters.
 - **EEPROM endurance:** never `command_save_settings` on a clean boot; only when a tier-A value
   changed.
 - **Unknown model:** refuse to come up operational rather than guess limits — a wrong model string
@@ -258,6 +276,6 @@ moves in [+10000, +50000], all settings restored, no EEPROM save:
 
 | Phase | Lands | Safe alone? | Depends on |
 |---|---|---|---|
-| 1 | per-FCU-version defaults + reconcile (antiplay-off, clear `BORDER_IS_ENCODER`, standoff) | yes | — |
+| 1 | per-FCU-version defaults + reconcile (antiplay-off, encoder-borders set + home-toggle, standoff) | yes | — |
 | 2 | soft limits + arrival gate (#412) | yes | — |
 | 3 | driver backlash (from-above) | yes | Phase 1 fleet-wide, Phase 2 |
