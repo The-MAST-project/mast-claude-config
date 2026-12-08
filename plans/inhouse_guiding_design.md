@@ -261,9 +261,11 @@ the loop up to `solve-field`'s `--cpulimit` -- is handled instead by a **short v
 ~8 s vs the 30 s acquisition default); a solve over budget is a failed validation, which the loop skips. An end-to-end run on a real
 mast02 mirror-in spec frame confirmed the bin-2 array route agrees with the unbinned solve at the fibre to 0.000".
 
-**Gates** (§3.3, "Bad data is not out of position"): `min_matched_stars` and `max_shift_arcsec` are enforced in the validator now
-(too few matches is a skip that counts toward the consecutive-failure alert; an oversized `E - g` shift is reported, not applied).
-The residual and scale/rotation gates arrive with the config surface.
+**Gates** (§3.3, "Bad data is not out of position") and their values live in `guiding.validation` (MAST_common
+`ValidationConfig`): `min_matched_stars`, a plate **scale** and **rotation** off the reused reference solve's, and
+`max_shift_arcsec` are enforced in the validator now (a quality-gate failure is a skip that counts toward the
+consecutive-failure alert; an oversized `E - g` shift is reported, not applied). `max_residual_arcsec` is wired but off
+until the solver reports a residual. The interval and the solve CPU budget are read live from the same block.
 
 **The correction is a shift of the guide reference, not a mount move.** The solve gives where the fibre points against the
 target, `E` (east and north, arcsec). From the *same* frame the tracker gives the loop's own displacement `g`: how far the guide
