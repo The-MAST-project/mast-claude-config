@@ -198,32 +198,38 @@ guide cadence first.
 `Guider.make_guiding_settings` does not ask for a save by default; a buffer-lifetime rule and test before the persistent
 buffer (Stage 0); and the guide loop on arrays from its first version (Stage 2).
 
-### 3.2 The guide log (decided 2026-11-23)
+### 3.2 The guide log (decided 2026-11-23; format reconciled to the build 2026-12-08)
 
-The guider writes a running log of its status and its correction decisions, as PHD2 writes its guide log, so that a
-post-mortem tool can show what it saw, decided and did: the error against time, which frames were corrected, held or
-ignored and why, the star count and scatter, when the stars were lost, what each validation solve found.
+The guider writes a running log of its status and its correction decisions -- the same post-mortem purpose as PHD2's
+guide log (the error against time, which frames were corrected, held or ignored and why, the star count and scatter, when
+the stars were lost, what each validation solve found) -- but in a **JSONL** format of our own, not PHD2's text layout.
 
-- **A guiding session has its own folder**, as an acquisition has: `<observing night>/Guidings/seq=NNNN,time=<UTC start>[,...]`
-  (`PathMaker.make_guiding_session_folder`, numbered per night in `Guidings/seq.txt`). It holds the guide log, the sampled
-  frames (§3.1) and the solve results of the session.
-- **The file is on the RAM disk**, written and flushed a line at a time (fast, and it survives a crash of the process), and
-  **shipped to the share with the folder when the session ends** (`Filer.move_ram_to_shared`). While it is open the folder is
-  claimed against the filer's movers (`MoveGuardian.protect`). What a crash leaves on the RAM disk is relocated by the filer's
-  startup sweep. It never raises: a log that cannot be written goes quiet after one warning and guiding goes on.
-- **The format** (`mast_guider.guide_log`, version 1.0) follows PHD2's: a header of `[Section]` and `key = value` lines
-  (unit, camera, exposure, plate scale, fibre pixel, algorithm and star-selection settings, the guide stars), `Guiding
-  Begins`, one CSV row per frame with `INFO:` event lines among the rows, `Guiding Ends` with the reason. It is **not**
-  PHD2's columns, which are pulse durations and directions; this guider sends sky offsets. A row has the measured
-  displacement in pixels and arcsec, the correction sent, the **decision** (`applied`, `deadband`, `clamped`, `settling`,
-  `validating`, `star_lost`, `held`, `no_frame`, `paused`), the star count and the number used, the scatter between stars,
-  SNR, star mass, HFD, whether the mount was settling, an error text, and a JSON `Detail` (per-star displacements, ...). Events
-  mark star acquired and lost, settle changes, validation solves (`VALIDATION`), reference changes and alarms.
-- **Reading it back**: `read_guide_log(path)` returns the header, the rows (numbers as numbers, blanks as `None`), the
-  events and the begin and end. The viewer is a separate tool, not built.
+- **One append-only file per observing night**, `guide-<night>.jsonl`, on a fast local path (the RAM disk,
+  `PathMaker.make_observing_night_folder(ram.root)`). A night holds several guiding sessions, so **every record carries the
+  `session_id`** and the viewer filters by it -- there is no per-session folder. It is flushed a line at a time (a viewer can
+  tail it; a crash leaves every completed line intact and the reader skips a torn last line). It never raises: a log that
+  cannot be opened or written goes quiet after one warning and guiding goes on.
+- **Copied to the share at each session end** into the night folder (`GuideLog.ship_to` -- a copy, since the night file is a
+  growing superset, so a re-ship of the same night refreshes it; the backend's teardown makes the call). The local file is
+  this class's; shipping it is the caller's.
+- **The format** (`mast_guider.guide_log`): one JSON object per line, each with `type`, `session_id` and `ts` (UTC ISO).
+  Four record types:
+  - `session_begin` -- `started`, `config` (exposure, binning, gain, cadence, the min-move thresholds) and `guide_stars`
+    (count, sigma window);
+  - `cycle` -- one per `GuideCycle` result: the `decision` (a `guide_cycle` outcome -- `applied`, `deadband`, `held_scatter`,
+    `star_lost`), the drift `dx`/`dy` (binned px), the sky `error_arcsec` `[ra, dec]`, the `correction_arcsec` `[ra, dec]` sent
+    (plain RA, Dec; absent on a held or lost cycle), `scatter_px` and `n_used`. These are sky offsets, not PHD2's pulse
+    durations;
+  - `event` -- an out-of-band event whose `event` field names the kind, with arbitrary extra fields: `star_lost`,
+    `reacquired`, and the validation kinds `validation`, `reference_shift`, `alert` (the validator logs into this same file,
+    design §3.3; the stage-moved shadow drop logs an `alert`);
+  - `session_end` -- `ended`, `reason`.
+- **Reading it back**: `read_guide_log(path)` returns the records in order (`list[dict]` -- begin, the cycles, the events,
+  end), a torn trailing line skipped. Stdlib only, so the reader needs no imaging stack. The viewer is a separate tool, not built.
 
-**Built (2026-11-23):** the folder helper (MAST_common `mast_guiding`), the writer and the reader, with tests. **Not built:** the
-guider that writes it (Stage 2), the viewer, and the choice of what the guider puts in `Detail` and in the header.
+**Built:** the nightly-file helper, the JSONL writer and the reader, with tests; and, since 2026-12-08, **the guider writes
+it** -- `session_begin` at `start_guiding`, a `cycle` per frame, the validation/alert events, and `session_end` + `ship_to`
+at stop. **Not built:** the viewer.
 
 ### 3.3 Validation (decided 2026-11-23)
 
