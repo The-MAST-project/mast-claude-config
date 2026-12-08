@@ -117,7 +117,7 @@ MountCorrector  (PWI4 mount_offset + Mount.wait_until_settled)
   at `cadence_seconds`. Frames captured *during* a correction+settle window are
   discarded (no measurement while the mount moves).
 - **Validation, in the same loop, in the background** (§3.3) — the guider exposes **full frames, binned 2x2**, every cycle,
-  and tracks its guide stars in a **region** of them about the fibre. Every `validation.interval_seconds` (default 60 s) a
+  and tracks its guide stars in a **circular selection region** about the fibre. Every `validation.interval_seconds` (default 60 s) a
   **background thread** extracts sources from the same region of the current frame, selects them with the **shadow model
   detected once at the reference**, and solves them as an xylist. The solved offset of the fibre, less the loop's own
   displacement in the same frame, **shifts the guide reference**, and the regular loop absorbs it. No `solve_and_correct`, no
@@ -239,12 +239,15 @@ detection and no allowance for drift. The guard: the guider records the stage po
 validation; if it has moved, an event is logged, the model is dropped, and the next reference detects a new one. It is the
 *geometry* that is reused (the umbra and penumbra, with their margin); the depth varies with the sky and is not assumed.
 
-**The region** is a rectangle about the fibre pixel from the config DB (`guiding.region`, half-width and half-height). It says
-which stars are eligible; the shadow model excludes the band and the low-coma preference of §11.4 applies. **One region serves
-both guiding and validation:** the guide stars are chosen from it once, at the reference, and the tracker follows them; the
-validation extracts fresh sources from it. On mast01 the shadow's penumbra half-width is about 1,960 px, so a region that reaches
-stars outside it needs a half-width of roughly 3,200 to 3,500 px and a half-height of 1,000 to 1,500 px, to be set from each
-unit's shadow.
+**The region** is the **circular selection region** (decided 2026-11-24), not a configured rectangle. It is a disc about the
+fibre pixel that **starts at the low-coma radius and grows by 25% a step until 30 stars are chosen** (MAST_unit
+`solvers/source_selection.py`; detection runs only inside the box that encloses it, so the cost follows the region and not the
+frame). It grows before the SNR floor is relaxed. It says which stars are eligible; the shadow model excludes the band and the
+low-coma preference of §11.4 applies. **One region serves both guiding and validation:** the guide stars are chosen from it once,
+at the reference, and the tracker follows them; the validation extracts fresh sources from the region the reference ended on,
+growing it again only if that no longer yields enough. On mast01 the shadow's penumbra half-width is about 1,960 px, wider than
+the 1,411 px low-coma radius, so the region's radius grows to roughly 3,200 to 3,500 px before it reaches stars outside the
+shadow; there is no half-width and half-height to set from each unit's shadow.
 
 **The validation** runs in a **background thread**, at low priority so it does not delay the loop, one at a time: a validation that
 falls due while the last is still running is skipped and logged, and a result that arrives after guiding has stopped is dropped.
@@ -411,7 +414,7 @@ startup, so fallback is minutes, documented per stage).
   `algorithm` (ra/dec aggressiveness + hysteresis, `max_correction_arcsec`,
   `settle_mode`), `star` (`min_snr`, `saturation_adu`, `mass_change_threshold`,
   `search_box_pixels`, `estimator`), `settle` (`pixels`, `seconds`, `timeout`),
-  `region` (`half_width_px`, `half_height_px`) and `validation` (`interval_seconds` = 60, `alert_tolerance_factor` = 1.5,
+  `validation` (`interval_seconds` = 60, `alert_tolerance_factor` = 1.5,
   `min_matched_stars`, `max_residual_arcsec`, `max_shift_arcsec`; §3.3). The existing
   `min_*_correction_arcsec`, `tolerance`, `cadence_seconds`, `rois`,
   `exposure/binning/gain` are reused. **Nothing else** in `common`.
@@ -516,6 +519,17 @@ and what has to be measured before building it.
   design matters for absolute astrometry and much less here, provided the **same estimator** is
   used on the reference and on every frame. What does not cancel is how the bias changes when
   seeing or focus changes; that is second-order.
+- **From the per-star offsets to one move at the fibre.** The frame-to-frame drift is modelled as a pure
+  **translation**: the built core (MAST_unit `mast_guider/core.py`) reduces the per-star offsets to one
+  `(dx, dy)` -- a robust median sets the centre, stars past `clip_sigmas` robust-sigma are dropped, and the
+  rest are averaged with inverse-variance (SNR-squared) weights. Under a translation every pixel moves
+  alike, so that `(dx, dy)` is the drift **at the fibre** even though the guide stars sit ~8 arcmin from it:
+  no projection by star position is needed, and the averaging only lowers the noise and rejects outliers.
+  `PixelToSky` (`pixel_to_sky.py`, §3) then turns it into the mount move with the **reference frame's own
+  WCS** (CRPIX at the fibre, CRVAL the lock): `correction = lock - WCS(fibre - d)`, in plain RA / Dec arcsec,
+  the CD matrix carrying scale, rotation and parity; the guider does **not** solve per frame. Field rotation
+  would break the "same at the fibre" step (the lever arm, §11.6 risk 3) -- the per-star scatter flags it and
+  the validation solve (§3.3) re-references.
 - Many stars average the noise down: from the simulation, 0.057 arcsec with 8 stars against
   0.019 arcsec with 60 at the fibre.
 - **The spread of the per-star displacements is a health signal.** With one star a cloud and a
@@ -539,14 +553,20 @@ and what has to be measured before building it.
   improves, a blend whose separation changes with seeing, or a star near the shadow whose shift
   flips with focus is a bad guide star. Also the fibre exclusion zone (§4) and an edge margin,
   because the mount drifts and stars leave the box.
-- **Also take the coma cut (decided 2026-11-22).** Prefer stars inside the low-coma disk (`low_coma_radius` about the
-  unit's optical centre) and drop the ones outside it. Coma cancels in a differential measurement (11.2), but
-  coma-affected stars respond differently when seeing or focus changes, and the loop should not rest on them.
-  The radius is a cut, not a ranking: take whatever clean stars the disk holds. Do **not** widen it to reach 30
-  stars as the astrometry selection does; with too few stars, say so (risk 1) instead of admitting coma-affected ones.
-- **How.** Run the same `select_sources` pass, shadow detector and hot-pixel mask on the reference frame, in the
-  guide region's geometry, once, and keep the survivors. Three consequences (the first two are decisions of
-  2026-11-22):
+- **Also prefer the low-coma stars (a ranking, correcting the 2026-11-22 "hard cut").** The circular selection region
+  (§242) **starts** at the low-coma disk (`low_coma_radius` about the unit's optical centre), so inner, low-coma stars are
+  taken first. Coma cancels in a differential measurement (11.2), but coma-affected stars respond differently as seeing or
+  focus changes, so the loop rests on the inner stars when it can. It is a preference, **not** a hard cut: because the fibre
+  sits inside the fold mirror's shadow (consequence 1) the inner disk is usually empty, so the region grows past the low-coma
+  radius -- by 25% a step, drawing stars from **both sides of the band** -- until the selection target is met, exactly as for
+  astrometry.
+- **How.** The guider reuses the unit's source selection unchanged (MAST_unit `mast_guider/core.py`): it runs `select_sources`
+  once on the reference frame with the shared `SelectionParams` -- so `n_target` = 30 as for astrometry, with `low_coma_radius`
+  passed as the region's starting radius -- keeps the `KEPT` set, and re-measures each with the same windowed centroid used on
+  every later frame. The guide-specific knob is **`min_stars`** (default 1): the fewest survivors that still yield a
+  measurement, below which a frame reports too-few rather than admitting bad stars. Reaching ~30 is wanted, not avoided --
+  more stars lower the noise (0.057 arcsec at 8 stars, 0.019 at 60; §11.2) and make the per-star scatter a usable health
+  signal. Three consequences (the first two are decisions of 2026-11-22):
   1. **The fibre is always inside the shadow, so the guide stars are never in the ROI's middle.** The target on the
      fibre sits in the fold mirror's shadow by construction (its light has to reach the fibre). A small ROI centred
      on the fibre therefore lies inside the band, and the guide stars must come from **outside** it. **Measured on
@@ -623,8 +643,10 @@ distrusted. An optional layer shows the stars the hard rejects dropped, labelled
 ### 11.8 Open questions
 
 1. Whole-frame correlation or per-star stamps (11.5).
-2. The combination rule: weighted median, or a clipped weighted mean, and the weights.
-3. Translation only, or translation plus rotation (11.6).
+2. The combination rule: weighted median, or a clipped weighted mean, and the weights. *Resolved in the
+   built core (§11.2): a clipped weighted mean -- robust median centre, `clip_sigmas` rejection, SNR-squared weights.*
+3. Translation only, or translation plus rotation (11.6). *The built core fits translation only per frame,
+   with the validation solve (§3.3) absorbing rotation and scale; whether to add a per-frame rotation term is still open.*
 4. When to re-reference during a long guiding run.
 5. What the loop does when too few stars remain, or the scatter is too high: hold corrections
    (this fits v1 "stop and report" of §4), and when to give up.
