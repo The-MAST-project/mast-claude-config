@@ -144,6 +144,11 @@ MountCorrector  (PWI4 mount_offset + Mount.wait_until_settled)
   `settle.seconds`, else `settle.timeout`". Drives `status()` and the **FCU-v2
   stage-to-SPEC handoff** (today buried in PHD2's `StartGuiding` handler — it
   moves to `MastGuider` on first-settle).
+  **Built (2026-12-08, a first cut):** `MastGuider.guider_status()` returns the shared `PHD2GuiderStatus`
+  with `is_guiding`, `avg_dist` (the latest frame's error) and `scatter_px`, and `is_settling` as the
+  handover gate -- True until the lock is held *and* the latest error is within the guiding tolerance, so
+  control waits for `is_guiding and not is_settling`. The sustained-for-`settle.seconds` criterion and
+  `sky_quality` are still to come; the gate keys off the last cycle for now.
 
 **Where each PHD2 hat lands:**
 
