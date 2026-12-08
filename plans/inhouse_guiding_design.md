@@ -249,12 +249,21 @@ growing it again only if that no longer yields enough. On mast01 the shadow's pe
 the 1,411 px low-coma radius, so the region's radius grows to roughly 3,200 to 3,500 px before it reaches stars outside the
 shadow; there is no half-width and half-height to set from each unit's shadow.
 
-**The validation** runs in a **background thread**, at low priority so it does not delay the loop, one at a time: a validation that
-falls due while the last is still running is skipped and logged, and a result that arrives after guiding has stopped is dropped.
-It takes the current frame (held until it is done), extracts sources from the region, selects them with the shadow model, writes
-an xylist in full-frame pixels with the full frame's size and CRPIX at the fibre pixel, and runs `solve-field` on it. In our
-timings that step took 1.3 s of the `selective` call; the 8 s of shadow detection is no longer paid, and the extraction and
-selection are over the region, to be measured.
+**The validation runs synchronously in the loop (decided 2026-12-08, revising the earlier background-thread plan).**
+It reuses the loop's current in-memory frame (the solver's array route, §3.1), extracts sources from the region, selects them with
+the shadow model detected once at the reference, writes an xylist in full-frame pixels (full frame's size, CRPIX at the fibre), and
+runs `solve-field`. **Measured on mast08, this costs ~1.5 s** (solve-field ~0.65 s + selection ~0.3 s + ~0.5 s stage/IO), with the
+shadow cached — the ~1.9 s shadow detection is paid once at the reference, not per cycle. A thread was dropped because at ~1.5 s
+once a minute the gain (no ~1.5 s stall) does not justify the cost: a synchronous solve makes `E - g` trivial (the loop's drift `g`
+for the same frame is right there, no cross-thread hand-off of frame+measurement), the verdict is consumed inline, and there is no
+skip-overlapping / drop-late / buffer-lifetime bookkeeping. The one risk a thread guarded against -- a pathological field stalling
+the loop up to `solve-field`'s `--cpulimit` -- is handled instead by a **short validation CPU budget** (`VALIDATION_SOLVE_CPU_SECONDS`,
+~8 s vs the 30 s acquisition default); a solve over budget is a failed validation, which the loop skips. An end-to-end run on a real
+mast02 mirror-in spec frame confirmed the bin-2 array route agrees with the unbinned solve at the fibre to 0.000".
+
+**Gates** (§3.3, "Bad data is not out of position"): `min_matched_stars` and `max_shift_arcsec` are enforced in the validator now
+(too few matches is a skip that counts toward the consecutive-failure alert; an oversized `E - g` shift is reported, not applied).
+The residual and scale/rotation gates arrive with the config surface.
 
 **The correction is a shift of the guide reference, not a mount move.** The solve gives where the fibre points against the
 target, `E` (east and north, arcsec). From the *same* frame the tracker gives the loop's own displacement `g`: how far the guide
