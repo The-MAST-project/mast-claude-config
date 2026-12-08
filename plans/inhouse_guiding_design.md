@@ -133,9 +133,9 @@ MountCorrector  (PWI4 mount_offset + Mount.wait_until_settled)
 - **`CorrectionPolicy`** (`correction_policy.py`) — the PHD2 port (§4); pure,
   `update(error_arcsec) -> RaDec | None`.
 - **`MountCorrector`** (`mount_corrector.py`) — thin adapter over `Mount` /
-  `PWI4.mount_offset` + `Mount.wait_until_settled(SettleMode.OFFSET_STEP)`.
-  Isolates the discrete-vs-rate choice (§5) so it can change without touching
-  the loop.
+  `PWI4.mount_offset` (a gradual, bounded ramp) +
+  `Mount.wait_until_settled(SettleMode.OFFSET_GRADUAL, channels=("ra","dec"))`.
+  Isolates the ramp/settle choice (§5) so it can change without touching the loop.
 - **`PixelToSky`** — the CD matrix from a plate solve gives rotation + parity +
   scale, cached at guide start and refreshed on each validation solve. This is
   what makes PHD2's **direction-calibration dance unnecessary**: we read the
@@ -328,29 +328,28 @@ failures in a row raise an alert of their own: the guider cannot validate.
 
 ## 5. Correction strategy
 
-**Default: discrete `mount_offset(ra_add_arcsec=…, dec_add_arcsec=…)` steps** —
-the `ApproachMode.DISCRETE_STEP` pattern already proven in
-`solve_and_correct` (`solving.py`):
+**Chosen (implemented): a gradual, *bounded* `mount_offset` ramp** (`MountCorrector`,
+`mount_corrector.py`) — the `ApproachMode.GRADUAL_BY_RATE` pattern already proven in
+`solve_and_correct` (`solving.py`). Each correction is applied with
+`ra/dec_add_gradual_offset_arcsec` at a size-scaled rate (`_gradual_rate`: a small move creeps on, a
+large one slews but stays rate-limited), then we settle on the commanded channels with
+`Mount.wait_until_settled(SettleMode.OFFSET_GRADUAL, channels=("ra","dec"))`, which waits on the signed
+`gradual_offset_progress` reaching ±1.0 (never `is_moving`, which cannot see a ramp the servo follows).
 
-- Guide corrections are sub-arcsec; measured settle for offset steps is a few
-  seconds, and small steps settle fastest.
-- It is **idempotent and stateless** — a rate-based correction that fails to stop
-  (crash, timeout) leaves the mount drifting; a discrete step cannot.
-- The research (§2) settles the design question: a PulseGuide is just a quantized
-  write to the same accumulator, so nothing is lost by writing discrete offsets
-  directly.
+*(An earlier draft defaulted to a discrete `OFFSET_STEP`; the gradual ramp was adopted because it keeps
+what mattered about the discrete step while spreading large deltas smoothly.)*
 
-Two config knobs make it tunable without touching the loop:
-
-- `correction.settle_mode: wait | blank_frames` — either
-  `Mount.wait_until_settled(SettleMode.OFFSET_STEP)`, or (cheaper at short
-  cadence) discard the next 1–2 frames as a time-based blank. The `blank_frames`
-  mode **cannot deadlock**, which matters given the wind finding below.
-- Settle tolerances must be **wind-realistic and sourced from `unit_conf`**.
-  Measured `dist_to_target` gusts to **5.9″**, so `wait_until_settled`'s 0.5″
-  default is unsatisfiable in wind (calibration already uses 10″). Closing
-  `mount.py`'s existing "source tolerances from `unit_conf`" TODO is a Stage-0
-  item.
+- **Still bounded and idempotent.** `*_add_gradual_offset_arcsec` ramps toward a *bounded total* and
+  stops there — it is **not** a free-running rate. A process that dies mid-ramp converges to the
+  commanded offset rather than drifting (the property the discrete step was chosen for), so the §2
+  research still holds: a PulseGuide is just a quantized write to the same accumulator.
+- **Smooth.** A large correction slides on at a capped speed instead of jerking the mount in one step,
+  which matters in wind. A ramp to a bounded total cannot deadlock either — it completes at ±1.0.
+- Guide corrections are sub-arcsec, so most ramps are short; a rate floor keeps a near-zero axis from
+  commanding a never-completing (zero-rate) ramp.
+- Settle tolerances must be **wind-realistic and sourced from `unit_conf`**. Measured `dist_to_target`
+  gusts to **5.9″**, so `wait_until_settled`'s 0.5″ default is unsatisfiable in wind (calibration already
+  uses 10″). Closing `mount.py`'s existing "source tolerances from `unit_conf`" TODO is a Stage-0 item.
 
 Dead-band and clamp apply in PHD2 order: MinMove (revived
 `min_*_correction_arcsec`) **after** hysteresis filtering, then clamp to
@@ -477,7 +476,8 @@ hardware):
 ## 10. Open questions
 
 1. **PulseGuide ramp shape** — step vs ramp during a pulse (§2); read-only
-   verifiable, informs a timed-rate `MountCorrector` variant only.
+   verifiable, informs a timed-rate `MountCorrector` variant only. *(Moot for the chosen design:
+   `MountCorrector` uses a bounded gradual offset, not a timed rate — §5.)*
 2. **Guide-star geometry vs the fiber** — exclusion-zone radius around the
    SpecRoi; is a star *near* the fiber preferred (differential flexure) or is the
    field edge fine?
