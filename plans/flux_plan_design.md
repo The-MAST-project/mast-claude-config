@@ -38,6 +38,8 @@ Decided with the user, 2026-12-22:
    the detector: **no unit moves while the flux meter exposes** (section 4.2, invariant).
 8. **Control aborts the plan and propagates the abort** to the unit and spectrograph machines,
    whose local `abort` endpoints end their own part.
+9. **Param's analysis keeps reading the old layout, and control links it** (6, 9). The plan's
+   products stay in the plan's products folder; the old folder is a link to a view of them.
 
 Proposed in the conversation and accepted as the basis of this plan (change in review if it does
 not hold):
@@ -372,6 +374,26 @@ Three ways; the first is recommended.
 - **State and events**: `UnitRunState` gains a `SPIRALING` state (a unit between `ACQUIRED` and
   its result), and `STATE_EVENT` the matching event; one event per step would be noise, so steps
   go to the products, not the events.
+- **The old layout, by link.** Param's analysis reads
+  `<share>/MAST/<unit>/<night>/FluxMetering/NNNN/`: the imager frames as
+  `step-<ring>-<step>-<frame>.fits`, the flux frames as `flux-<ring>-<step>-<frame>.fits` beside
+  them, and `result.json` (the orchestrator's `DECISIONS.md`, 2026-11-15, which treats the path as
+  an interface). A plan keeps its products in its own folder, so control builds a **view** of each
+  unit's run there, in that shape, and links the old place to it:
+  1. **The view**: a folder under the plan's products (`<root>/<stage>/<unit>/FluxMetering/`)
+     of **relative file links**, named in Param's convention, pointing at the unit's frames
+     (its session folder on the share) and at the spectrograph's flux frames, where they were
+     produced, plus a `result.json` in the old record's shape (the old keys kept, the plan's own
+     added). Nothing is copied or moved: the frames stay with the producers that filed them.
+  2. **The link**: a **relative directory link**
+     `<unit's folder>/<night>/FluxMetering/NNNN` to the view, `NNNN` the next free number in that
+     folder, so it cannot collide with a run the unit or the orchestrator filed there.
+  Both are made where `PlanProducts.link` makes its links: control runs where the share is a local
+  disk, and a relative link resolves on control and through the share alike. As there, the targets
+  may not exist yet (products reach the share after the RAM-to-share move), links are made
+  idempotently as frames are reported, and a missing target is not an error. The old
+  `Z:\MAST\<unit>\...` path therefore keeps working for Param, while the plan's own folder stays
+  the home of the run. Fiber-focus runs are not covered (section 9).
 - **The result** per unit, written into the plan's products: every step (step#, cell, ring,
   offset, value, saturated), the argmax, `(dx, dy)` in detector pixels, the fibre position the
   run assumed (`guiding.rois[<fcu>].fiber_x/y`), and the settings. Never written to the
@@ -434,11 +456,26 @@ after phase 3, not before.
    does. If the plan is to leave the mount at the acquired pointing, that is **a unit change**
    (a reset-offset call, or `spiral_end_path` doing it), asked for before phase 2. If a flux plan
    may leave the mount as it is, nothing is needed.
-6. **The products' layout.** Param's analysis reads `FluxMetering/NNNN` under the unit's own
-   folder on the share (`Z:\MAST\mast03\<night>\FluxMetering\0012`), which the orchestrator
-   keeps to as a contract (its `DECISIONS.md`, 2026-11-15). A plan files its products under
-   `plans/products/PLAN_<ulid>/`. His tooling has to read the new layout, or the plan has to
-   leave a compatible link; ask him which.
+6. **The old layout is linked (decided); its content is not settled.** The link gives Param the
+   *folders* he reads. What he reads **in** them is a survey run (the orchestrator's `save-spirals`,
+   which he runs and analyses): a fixed number of rings, no stop rule, **M imager frames at each cell**
+   from the unit's `expose` on a **frameless** spiral session, and **one flux frame paired with each
+   imager frame** (`flux-<ring>-<step>-<frame>` beside `step-<ring>-<step>-<frame>`), all analysed
+   offline. The spiral of 4.2 as designed is the other kind: one step frame (`frames=true`), a flux
+   series per step, an online stop rule and a reference-against-argmax correlation. To fill his
+   folders the plan's spiral needs a **survey form** as well:
+   - `patience_rings` absent walks all `max_rings`, as `save-spirals` does;
+   - an optional imager series per cell (`number_of_frames`, `exposure_seconds`), taken with the
+     unit's `expose` after the barrier, **at the same time as** the flux series (the invariant
+     bars motion, not simultaneous exposure), with the spiral session frameless, so the unit
+     correlates nothing and the view's `result.json` carries the analysis he does himself;
+   - the pairing of the M frames. The orchestrator pairs by time overlap, which needs the clock
+     offset between hosts (`ClockOffset`, `Window`); pairing by index within the cell is simpler
+     and loses the guarantee that a flux frame and an imager frame overlap in time.
+
+   **To ask Param**: does his analysis need each flux frame to overlap its imager frame in time,
+   or only to belong to the same cell and index? Which keys of `result.json` does he read? The
+   answer decides whether the survey form needs the time pairing back.
 7. **The fiber-focus run** (flux frames at a series of FCU focus positions) is a different kind
    of plan: a series over a focus parameter, with no spiral. Out of scope here; if wanted, it is
    a field on `FluxSeries`, not a second instrument.
@@ -474,4 +511,4 @@ stopgap by its own README (the camera service to MAST_spec#129, the runs to MAST
 to clear before moving the stage; an abort mid-motion leaves the mirror between presets; a hot
 pixel can pass for the fibre; a dark cell is unmeasurable, not zero; and one flux frame per
 imager frame was what the analysis wanted (the 2026-11-15 entry), which a step's median replaces
-here only if the analysis agrees (section 9, item 6).
+here only if the analysis agrees (section 9, item 6, and 6 for the link).
