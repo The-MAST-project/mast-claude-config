@@ -4,6 +4,15 @@
 that maximises light through the fibre, and measure how far that is from where acquisition
 put the star. Written 2026-08-29.*
 
+> **Superseded, 2026-12-22, by [`flux_plan_design.md`](flux_plan_design.md).** The unit-driven
+> `acquire_and_find_max_flux` described here is not going to be built: flux metering is now a
+> plan, orchestrated by control, with the exposures taken by the spectrograph's flux camera.
+> What this document still contributes is method, which the new plan cites: the argmax and the
+> reference-against-argmax correlation (sections 3 and 6), aperture photometry (18), the median
+> of a step's exposures (5.6), saturation (5.4), and the sign convention check (9.1). The
+> unit-side models, folder path and activity flag it describes are being removed
+> (MAST_common#233, MAST_unit#407). Kept below unchanged, as the record of the earlier design.
+
 **Status: planned, not built.** Nothing in this document is implemented. Section 12 is the
 sequencing: repeatability before sky coverage, and no configuration is changed by the code.
 
