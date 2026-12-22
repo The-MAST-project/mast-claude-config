@@ -6,8 +6,9 @@ its fibre best. Written 2026-12-22 with the user.*
 
 **Status: plan. No code changed.** Checked against MAST_common `master` @ `39c4c8a`,
 MAST_control `master` @ `57dc58d`, MAST_spec `master` @ `3ee714b` and, for the unit's spiral
-endpoints, the MAST_unit checkout on branch `mast-guider` @ `cbd4047`. The orchestrator's
-source was **not** read for this plan; what is said of it comes from the two earlier plans.
+endpoints, the MAST_unit checkout on branch `mast-guider` @ `cbd4047`. The
+orchestrator's source was read on 2026-12-22 at `586e51b` (2026-11-16), and the corrections that
+came of it are in sections 3, 4 and 5 and listed in section 10.
 
 This plan builds on `spec-flux-camera-plan.md` (the Zelux on the spec's API, 2026-11-16) and
 **supersedes `flux_metering_design.md`** (the unit-driven `acquire_and_find_max_flux`). Section 2
@@ -102,8 +103,9 @@ black_level         = 3
 [spec.settings.spiral]            # optional: present = the spiral form
 x_step_arcsec  = 2.0
 y_step_arcsec  = 2.0
-max_rings      = 4
-no_gain_rings  = 1                # stop when this many rings add no improvement
+max_rings         = 4
+patience_rings    = 1             # stop after this many complete rings with no improvement
+max_radius_arcsec = 40.0          # and never beyond this angle from the origin
 ```
 
 - `SpecInstruments` gains `"flux"` (`common/spec.py:135`); `SpectrographModel.settings` gains
@@ -113,8 +115,8 @@ no_gain_rings  = 1                # stop when this many rings add no improvement
   for gain and black level (the SDK takes `c_int`; a float raised `TypeError` in the old code).
   The camera's ranges (gain 0-480, black level 0-511, exposure 64 us - 26.8 s) are checked at
   the validity layer, not in the model, as the highspec grating is.
-- **`FluxSpiral`**: the fields above. The names are placeholders until the stop rule is ported
-  (section 6); the *place* is decided. There is **no settle time in it**: the unit's step does not
+- **`FluxSpiral`**: the fields above, which are the orchestrator's own (`RingRule` and its
+  `max_radius`, `spiral.py` and `run.py`); only the plan's spelling is new. There is **no settle time in it**: the unit's step does not
   answer until the mount has settled (section 4.2), so a plan field would only guess at what the
   unit already knows.
 - **Without `spiral`**: the series runs once, at the fiber stage's `flux` preset. With it: at
@@ -148,6 +150,7 @@ A plan with no `target` is the spectrograph-only path control already has
 ```text
 execute(plan)
   every unit: focus (optional) -> acquire, with_guiding=false -> UnitRunState.ACQUIRED   (exists)
+  every unit, in parallel: fold mirror to the `spec` preset (stage/move_to_preset), awaited  (new)
   spectrograph: check operational and idle; engage the flux stop under the plan token     (new)
   every unit, in parallel: spiral_new_path(x_step, y_step, frames=true,
                            save_intermediate_exposures=true) -> reference frame, tracking on
@@ -205,7 +208,9 @@ execute(plan)
   stops tracking, so its star drifts and its trace smears from then on. So, **before the next
   exposure**, control:
   1. aborts it (`unit/abort`, awaited; this stops the mount's tracking and closes the spiral
-     session, 4.3), and
+     session, 4.3) **and waits for the unit's `Aborting` activity to clear**, because a stage
+     move sent while the stage is still aborting is stopped too (the orchestrator's
+     `abort_and_park` learned this), and
   2. **moves its fold mirror out of frame**, which shuts off that unit's light input to the
      fibre: the unit's stage to its **`Min`** preset, the out-of-frame position (the stage's park
      position, `Stage.presets` in `stage.py`), awaited and checked at the preset. Not `Sky`: that
@@ -225,6 +230,11 @@ execute(plan)
 - **A unit's own stopping rule**: each unit's values decide for that unit alone (a ring that adds
   nothing, or `max_rings`). With a camera that separates traces each unit has its own values;
   with the Zelux there is one unit and one set.
+- **The mirror goes in after the acquisition, and is awaited on its position.** An acquisition
+  with no handover leaves it where it is; the orchestrator moves it to `spec` explicitly
+  (`UnitClient.put_mirror_in`) and waits on `stage.at_preset`, **not on a "moving" flag, which
+  reads false for up to a poll period after the move is commanded**. Control does the same,
+  in parallel for every unit, before the first exposure.
 - **`with_guiding = false`**: control already has it. `UnitRunState.ACQUIRED` is the state of a
   unit acquired and left there, `count_ready` counts it as ready, and `_acquire` passes
   `handover_automatically_to_guider="false"` (`execution.py`). No change to the unit engine.
@@ -242,6 +252,11 @@ Control's `PlanExecution.abort()` already does the first two of these (`executio
    itself never waits (`spiral_search.py`, `SpiralSearch.abort`). **Check, not assumed**: the
    mount is left at its stepped offset, tracking off. That is acceptable for an abort only if
    nothing downstream relies on the mount being at the origin.
+   **A unit aborted while its mirror was moving leaves it between presets**, where the unit counts
+   as not operational and refuses every run (found by Param on mast03, 2026-11-15, and fixed in
+   the orchestrator by parking at `Sky`). So control, after the abort has finished
+   (`Aborting` clear), parks any unit whose mirror is at neither preset at `Sky`, as
+   `abort_and_park` does; a dropout goes to `Min` (4.2) instead.
 2. **The spectrograph**: `PUT spec/abort`, but only `if self.spec_started and not
    self.spec_finished`. The spiral form must set `spec_started` when it engages the stage, or an
    abort in the spiral will not reach the spectrograph.
@@ -258,14 +273,22 @@ Control's `PlanExecution.abort()` already does the first two of these (`executio
 
 ### 4.4 Getting `(dx, dy)`
 
-Two ways, one to be confirmed (section 9):
+Three ways; the first is recommended.
 
-- *Offline correlation*: keep the intermediate frames and correlate reference against argmax
-  afterwards with `spiral_correlate_steps`. No mount move back. But that endpoint is documented
-  against the flux-metering run folders and `flux_metering_runs`, which MAST_unit#407 removes;
-  **what survives must be verified first**.
+- **Correlate in control, from the share, as the orchestrator does.** `correlate.py` and
+  `frame_shift.py` read the reference frame and the argmax step's frame from the share
+  (`read_arriving`, which waits for the mover: `FRAME_ARRIVAL_TIMEOUT_S = 180`) and correlate them
+  around the fibre position the unit resolved, read from the session's own `result.json`
+  (`phase_cross_correlation`, crop to the usable field, background subtraction, spikes
+  flattened). It needs only the frames, so **it does not depend on any unit endpoint** and no
+  mount move back. Control owns the share. It adds `scikit-image` and `astropy` to control.
+- *The unit's `spiral_correlate_steps`*: correlates two steps of a finished run on the unit. It is
+  documented against the flux-metering run folders and `flux_metering_runs`, which
+  MAST_unit#407 removes, so what survives would have to be verified first. Not needed if the first
+  way is taken.
 - *Walk back*: `spiral_previous_step` until the argmax cell, then `spiral_end_path`, which
-  correlates the final frame against the reference. Works with what is there, costs steps.
+  correlates the final frame against the reference on the unit. Works with what is there, costs
+  steps and mount moves.
 
 ## 5. MAST_spec
 
@@ -314,12 +337,24 @@ Two ways, one to be confirmed (section 9):
   to it as to the unit's verbs: the handler must raise the flag it advertises and always clear it.
   `PUT /spec/flux/engage` and `/release` bracket the session; `release` is also what the
   spectrograph's "my part is done" notification follows.
-- **Photometry**: the flux calculation fetched from the orchestrator repo becomes pure functions
-  in `flux/photometry.py` (numpy, no SDK, no filing), so it is testable without hardware. Per
-  frame: aperture sum minus background (aperture photometry, `flux_metering_design.md` 18);
-  per step: the median over the step's frames; saturation reported, never hidden. The aperture
-  (centre and radius on the sensor) comes from config, **per unit**, so the one number needed to
-  move to a many-trace camera already has its place.
+- **Photometry**: the orchestrator's `measure_frame` (`photometry.py`, with the core of
+  `aperture_photometry_single.py`), as pure functions in `flux/photometry.py` (numpy, no SDK, no
+  filing), testable without hardware. **It finds the fibre output in each frame**: the brightest
+  connected group above the detection threshold, discarding groups whose counts sit in one pixel
+  (a hot pixel, a cosmic ray), then integrates a **fixed-radius** aperture over a background
+  estimate. A frame that finds nothing (the common case, far from the peak, where the fibre is
+  dark) is **re-measured at the last position found**, through the same aperture, so the flux
+  curve stays continuous; with no position yet it is unmeasurable, **`None`, not zero**, so a
+  dark cell is never the worst cell. Its guards are kept: a detection narrower than 3 px FWHM is
+  not the fibre (run 0006 locked onto a hot pixel and reported 1338 counts where the fibre
+  measured 92666), and a step is saturated when more than 2 pixels in the aperture are. Per step:
+  the median over the frames. Of the 1,793-line module, only the detection, background and
+  aperture core is wanted; the CLI, plots and CSV stay behind. Dependencies: `photutils`,
+  `astropy`, `scipy`. Provenance (copied from MAST_unit at `9fc7be6`, from `MAST_fiberhead_testing`
+  before that) goes in the module docstring and a `VENDOR.md`-style note.
+  **There is no configured aperture for the Zelux.** A per-unit aperture, a place and a radius on
+  the sensor, is what a many-trace camera would need, and belongs behind the camera contract
+  then, not now.
 - **Exclusivity**: while engaged, `Spec.acquire`, the assignment path and the highspec paths refuse
   with the reason (they all move the same stage today).
 - **Products**: `PathMaker.make_flux_camera_folder` (in MAST_common) for the RAM area; the plan's
@@ -331,8 +366,9 @@ Two ways, one to be confirmed (section 9):
   `plan.spec.instrument == "flux"` and `plan.spec.settings.spiral` is set. The static form needs
   nothing new.
 - **A stepping policy**, a pure function from the values so far to "next, or stop": ported from
-  the orchestrator's `RingRule` (`run.py`), unit-tested without a plan. The ring rule and the
-  fields in `FluxSpiral` are fixed together when it is ported.
+  the orchestrator's `RingRule` (`spiral.py`: a complete ring with no improvement, `patience_rings`,
+  `max_rings`, a step with unmeasurable flux skipped and a step with no reported ring completing
+  none), plus `max_radius_arcsec`, unit-tested without a plan. It is already pure and tested.
 - **State and events**: `UnitRunState` gains a `SPIRALING` state (a unit between `ACQUIRED` and
   its result), and `STATE_EVENT` the matching event; one event per step would be noise, so steps
   go to the products, not the events.
@@ -372,7 +408,7 @@ after phase 3, not before.
 ## 9. Open questions
 
 1. **One trace or several (open by decision).** What the design fixes either way: the per-unit
-   aperture in config, the unit in every frame's headers, the result keyed by unit, and the camera
+   aperture for a many-trace camera (not needed for the Zelux, 5.3), the unit in every frame's headers, the result keyed by unit, and the camera
    behind a contract. The orchestration of 4.2 handles one unit or many without a branch. **To be
    decided**: whether the camera contract declares how many traces it separates (`traces`), so a
    plan naming more units than the camera can tell apart is refused at validation. Proposed: yes
@@ -389,18 +425,53 @@ after phase 3, not before.
    simultaneous as in the old design; the star is tracked between them, but each step is longer
    by an imager exposure. If that costs too much, a step without the intermediate frame
    (`save_intermediate_exposures=false`) shortens it and leaves only the reference and the final.
-4. **`(dx, dy)` route** (4.4): what of `spiral_correlate_steps` survives MAST_unit#407, or walk
-   back.
-5. **What "the right thing" is for the unit's abort after a spiral** (4.3): it stops tracking and
-   leaves the offset. If the unit must also return the mount to the origin, that is a unit change,
-   not a plan one.
-6. **The fiber-focus run** (flux frames at a series of FCU focus positions) is a different kind
+4. **`(dx, dy)` route** (4.4): proposed, correlate in control from the share. To confirm that
+   control's environment can take the imaging dependencies, and that the unit's session
+   `result.json` and the step frames are on the share in the layout the orchestrator reads.
+5. **The mount is left at the last cell, tracking off, after every spiral** (the orchestrator's
+   README, "Known gap"): at a normal end as well as an abort. The unit's in-built flux metering
+   reset PWI4's spiral offset; the operator spiral does not, and the unit API has no call that
+   does. If the plan is to leave the mount at the acquired pointing, that is **a unit change**
+   (a reset-offset call, or `spiral_end_path` doing it), asked for before phase 2. If a flux plan
+   may leave the mount as it is, nothing is needed.
+6. **The products' layout.** Param's analysis reads `FluxMetering/NNNN` under the unit's own
+   folder on the share (`Z:\MAST\mast03\<night>\FluxMetering\0012`), which the orchestrator
+   keeps to as a contract (its `DECISIONS.md`, 2026-11-15). A plan files its products under
+   `plans/products/PLAN_<ulid>/`. His tooling has to read the new layout, or the plan has to
+   leave a compatible link; ask him which.
+7. **The fiber-focus run** (flux frames at a series of FCU focus positions) is a different kind
    of plan: a series over a focus parameter, with no spiral. Out of scope here; if wanted, it is
    a field on `FluxSeries`, not a second instrument.
-7. **Transparency drift** over a 20 to 40 minute spiral (`flux_metering_design.md` 5.2, 18): a
+8. **Transparency drift** over a 20 to 40 minute spiral (`flux_metering_design.md` 5.2, 18): a
    revisit of the origin every ring would measure it. Not designed; the stepping policy is where
    it would go.
-8. **The `flux` stop's position** on the fiber stage: measured on site, then written into the
+9. **The `flux` stop's position** on the fiber stage: measured on site, then written into the
    specs document by the same route as the other presets.
-9. **Retiring `flux_meter_service`** (port 8003, started by hand): stop it before the spec
+10. **Retiring `flux_meter_service`** (port 8003, started by hand): stop it before the spec
    service holds the SDK, since one process can.
+
+## 10. What the orchestrator gives, and what it teaches
+
+Read on 2026-12-22 at `586e51b`: about 11,000 lines, 161 tests, 2026-10-13 to 2026-11-16, a
+stopgap by its own README (the camera service to MAST_spec#129, the runs to MAST_control#52).
+
+**Taken over:**
+
+| From | To |
+|---|---|
+| `spiral.py` `RingRule`, `representative_of` (median) | control's stepping policy (section 6) |
+| `photometry.py` `measure_frame` and the core of `aperture_photometry_single.py` | `flux/photometry.py` in MAST_spec (5.3) |
+| `correlate.py`, `frame_shift.py` | control's `(dx, dy)` (4.4) |
+| `flux_meter_service/thorcam.py` (226 lines) | `cameras/thorlabs/zelux.py` (5.1) |
+| `unit_client.py`: `put_mirror_in`, `abort_and_park`, `spiral_*` with `exposure + 120 s` timeouts | the mirror and abort rules (4.2, 4.3) and the step timeouts |
+
+**Not taken, and why:** the pairing of flux and imager frames by time overlap (`ClockOffset`,
+`Window`, `best_overlap`; replaced by step labels), the `/expose` byte transport and
+`/expose_and_save` (frames are products, 2), the Textual app (`app.py`), and the fiber-focus run
+(section 9). The orchestrator is deleted after phase 3, as the phasing says.
+
+**Lessons, kept as rules:** wait on a stage's position, not its moving flag; wait for `Aborting`
+to clear before moving the stage; an abort mid-motion leaves the mirror between presets; a hot
+pixel can pass for the fibre; a dark cell is unmeasurable, not zero; and one flux frame per
+imager frame was what the analysis wanted (the 2026-11-15 entry), which a step's median replaces
+here only if the analysis agrees (section 9, item 6).
