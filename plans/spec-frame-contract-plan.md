@@ -9,6 +9,22 @@ bench (calibration and tuning frames) and mastpipe at night (unattended quick-lo
 against MAST_spec `master` @ `f0eaae4`, MAST_common `master` @ `1f7d7ff`, mastpipe `main` @
 `2cce25f`. Line numbers below are at those commits.
 
+**Update, 2026-12-31: Na'ama's answers on the cards.** They settle the names and meanings
+below, and are written into MAST_spec#121, MAST_spec#122 and MAST_spec#135:
+
+- **Grating:** `DISPERSR`, the name MAST_spec already writes, not `GRATING`. mastpipe reads
+  both once mastpipe#7 merges. The value is exactly `Mg`, `Halpha` or `Ca`; otherwise the
+  card is left out.
+- **Lamp:** one `LAMP` card on both instruments: `thar`, `flat` (the qTh lamp) or `off`.
+  `krypton`, for DeepSpec's krypton lamp, is proposed and not yet confirmed.
+- **Arcs:** `IMAGETYP = light` with `LAMP = thar`. No new `FrameType` value is needed.
+- **Time:** `DATE-OBS` is the exposure start in UTC on both instruments, with
+  `TIMESYS = 'UTC'`. DeepSpec's mid-exposure time stays in `T_MID`.
+- **Targets:** `OBJ01`...`OBJ20`, one per unit, when several units feed a frame.
+- **Autofocus and focus-test frames:** `OBJECT = focus`.
+
+What Q1, Q2, Q5, Q6 and Q7 ask is still open.
+
 ---
 
 ## 1. Why one package
@@ -79,10 +95,10 @@ proposes about 21; tier 1 covers about 13 of them and about 8 wait (§4).
 | Group | Cards | Reader | Conflict with today / with #121, and the fix |
 |---|---|---|---|
 | Identity | `INSTRUME` on every path, autofocus included | mastpipe | HighSpec writes it on the assignment path only |
-| Frame type | `IMAGETYP` gains `arc` (and possibly `background`) | mastpipe | `FrameType` has no arc; mastpipe resolves `light` by content today; `FrameType.FLAT` already exists, but the plan-driven path cannot ask for any frame type (C5) |
+| Frame type | `IMAGETYP` as it is; `arc` is not needed (settled 2026-12-31). `background` is open | mastpipe | `FrameType` has no arc; mastpipe resolves `light` by content today; `FrameType.FLAT` already exists, but the plan-driven path cannot ask for any frame type (C5) |
 | Time | UTC `DATE-OBS` + `TIMESYS='UTC'` on the Newton | mastpipe (`DATE-OBS`); `TIMESYS` has no reader yet, it states the convention | Andor's `DATE` / `FRAME` come from the mast-ns-spec Windows clock, zone unknown; DeepSpec already writes UTC `T_*` |
-| Reduction keys | `GRATING` (`Mg` / `Halpha` / `Ca`) | mastpipe | #121 calls it `GRATPRE`; the value is already MAST_common's `HighspecPresets` name (`config/stage.py:9`), so only the name changes. Keep `GRATPOS` / `GRATOFF` |
-| | `LAMP` (one card) | mastpipe | #121 has one TBD card per lamp. Value set is open -- see Q3a |
+| Reduction keys | `DISPERSR` (`Mg` / `Halpha` / `Ca`) | mastpipe | Settled 2026-12-31. Was `GRATING` here and `GRATPRE` in #121; the value is already MAST_common's `HighspecPresets` name (`config/stage.py:9`), so only the name changes. Keep `GRATPOS` / `GRATOFF` |
+| | `LAMP` (one card) | mastpipe | #121 has one TBD card per lamp. Values settled 2026-12-31: `thar` / `flat` / `off` |
 | | `SHUTTER` (`closed` / `open` / `auto`) | mastpipe | #121 has a TBD per-camera name |
 | Stages | `SLITPOS` / `SLITPRE` / `SLITOFF` on both instruments; `GRATPOS` / `GRATOFF`, `SFOCPOS` / `SFOCPRE` / `SFOCOFF` on HighSpec | Yahel | none; mastpipe ignores them harmlessly |
 | Caller-supplied | `OBJECT`, `NOTES` | Yahel, mastpipe (`OBJECT`) | none |
@@ -119,14 +135,15 @@ proposes about 21; tier 1 covers about 13 of them and about 8 wait (§4).
 |---|---|---|---|
 | C0 | MAST_common (+ MAST_spec, MAST_unit) | New: make `fits_headers` the one FITS header writer -- a path-based write with `remove=` and a visible failure, one `Card` shape; then retire MAST_spec's `cameras/headers.py` and the inline `highspec.py` writer. Follow-up issue in each consumer repo | M0 |
 | C1 | MAST_spec | New: agree the tier-1 card list in one Discussion, commit it as a contract document in MAST_spec, and export one real header as a text fixture for mastpipe's tests | M0 |
-| C2 | MAST_spec | MAST_spec#121, re-scoped to tier 1: names aligned (`GRATING`, `LAMP`, `SHUTTER`), the tier-2 cards moved to a later section, instrument cards built by `Spec` (Q2) and written through the C0 writer | M1 |
+| C2 | MAST_spec | MAST_spec#121, re-scoped to tier 1: names aligned (`DISPERSR`, `LAMP`, `SHUTTER`), the tier-2 cards moved to a later section, instrument cards built by `Spec` (Q2) and written through the C0 writer | M1 |
 | C3 | MAST_common + MAST_spec | MAST_spec#122 unchanged; its open question 1 (per-unit targets) moves to C6 | M1 |
-| C4 | MAST_common + MAST_spec + mastpipe | New: frame identity and time -- `FrameType.ARC` (Q4), `INSTRUME` on every path, UTC `DATE-OBS` / `TIMESYS` from the Python clock at `start_exposure` | M1 |
+| C4 | MAST_common + MAST_spec + mastpipe | New: frame identity and time -- `INSTRUME` on every path, UTC `DATE-OBS` / `TIMESYS` from the Python clock at `start_exposure` | M1 |
 | C5 | MAST_spec | New: plan-driven HighSpec exposures ignore the plan (`exposure_duration=999`, `apply_settings` commented out) | before any plan-driven night |
 | C6 | MAST_control | Later: per-unit targets and participating units (`OBJnn`); the quick-look timer on mast-ns-control | M2 and later |
 
 C3 and C4 share MAST_common changes to the exposure settings and `FrameType`, so they go on
-**same-named branches** in both repos and CI pairs them. C4 also needs a same-named mastpipe
+**same-named branches** in both repos and CI pairs them. If a new `FrameType` value is ever
+added (none is needed for arcs, 2026-12-31), C4 also needs a same-named mastpipe
 branch updating `FRAME_TYPES` in `vocab.py` (and its docstring, which calls arc and background
 pipeline-only), or every mastpipe PR fails the fleet job once C4 merges. Each MAST_common signature change
 gets a follow-up issue in each consumer repo (closing keywords do not cross repos).
@@ -158,9 +175,10 @@ gets a follow-up issue in each consumer repo (closing keywords do not cross repo
    four band threads fan out (`deepspec.py:434`), rather than four concurrent reads of the
    shared stage controller and power switch, each delaying its band's shutter? Whether the
    Zaber library tolerates concurrent reads is unverified.
-3. **The tier-1 card list and its names**, in particular `GRATING`, `LAMP` and `SHUTTER` in
-   place of #121's `GRATPRE` and per-lamp cards.
-   - **Q3a. `LAMP` values.** The review proposed `off` / `ThAr` / `qTh` / `ThAr+qTh` and
+3. **The tier-1 card list and its names**, in particular `DISPERSR`, `LAMP` and `SHUTTER` in
+   place of #121's `GRATPRE` and per-lamp cards. *`DISPERSR` and `LAMP` settled 2026-12-31.*
+   - **Q3a. `LAMP` values.** *Settled 2026-12-31: MAST_spec writes `flat` for the quartz lamp;
+     with both lamps on, the card is left out.* The review proposed `off` / `ThAr` / `qTh` / `ThAr+qTh` and
      said mastpipe maps `qTh` to flat. mastpipe `main` does not: `lamp_state` is lower-cased
      with no map (`header_map.yaml:53`), and the classification rules match only `off`,
      `thar` and `flat` (`header_map.yaml:76-78`), so a `qth` or `thar+qth` frame stays
@@ -168,7 +186,7 @@ gets a follow-up issue in each consumer repo (closing keywords do not cross repo
      header. Either MAST_spec writes `flat` for the quartz lamp, or mastpipe adds a map
      (`qth: flat`) and a rule for both lamps on -- which side moves, and what is a both-on
      frame?
-4. **`FrameType.ARC` in MAST_common**, and does `BACKGROUND` (lamp off, shutter open) join
+4. **`FrameType.ARC` in MAST_common** *(settled 2026-12-31: not needed)*, and does `BACKGROUND` (lamp off, shutter open) join
    it? mastpipe's `exposure_type` map already accepts `background`.
 5. **The clock on mast-ns-spec:** is it on UTC and NTP-synchronized? A5 settles how to
    read Andor's legacy `FRAME` / `DATE`.
@@ -184,7 +202,7 @@ gets a follow-up issue in each consumer repo (closing keywords do not cross repo
    `apply_cards` overwrites, so every DeepSpec frame would silently change to
    `mast-ns-spec`. For a spectrograph fed by many telescopes, what should `TELESCOP` say?
    C1 settles it before the identity cards are applied.
-8. **Autofocus frames:** mark them (an `IMAGETYP` or `OBJECT` value) or leave mastpipe to skip
+8. **Autofocus frames** *(settled 2026-12-31: `OBJECT = focus`)*: mark them (an `IMAGETYP` or `OBJECT` value) or leave mastpipe to skip
    the `Autofocus/` folder by path?
 
 ### For the astronomers, not for Arie
